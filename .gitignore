@@ -26,3 +26,9 @@ Thumbs.db
 .vscode-server/
 .bash_history
 !.env.example
+
+# backup & temp files (may contain secrets)
+.env.bak*
+*.bak
+test_run.ts
+probe_html.ts
