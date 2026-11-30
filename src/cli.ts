@@ -1,11 +1,12 @@
 import readline from 'node:readline/promises';
 import { runAgentTurn } from './services/agent';
-import { deepseekSearch } from './services/search';
+import { deepseekSearch, extractImages } from './services/search';
 
 const GREEN = '\x1b[32m';
 const CYAN = '\x1b[36m';
 const GRAY = '\x1b[90m';
 const RED = '\x1b[31m';
+const YELLOW = '\x1b[33m';
 const RESET = '\x1b[0m';
 
 function printHelp(): void {
@@ -23,6 +24,30 @@ function line(char: string = '-'): void {
   console.log(GRAY + char.repeat(60) + RESET);
 }
 
+/** 打印图片直链区块（终端不能渲染图片，但直链可直接复制到浏览器打开） */
+function printImages(images: string[]): void {
+  if (images.length === 0) return;
+  console.log('');
+  console.log(YELLOW + '🖼 图片直链（复制到浏览器打开即可看图）' + RESET);
+  images.forEach((url, i) => {
+    console.log(YELLOW + '  ' + (i + 1) + '. ' + url + RESET);
+  });
+}
+
+/** 打印工具调用统计，便于现场演示时说明链路 */
+function printStats(turn: {
+  search: { resultCount: number } | null;
+  fetchStats: { ok: number; failed: number };
+  images: string[];
+}): void {
+  const parts: string[] = [];
+  if (turn.search) parts.push('搜索 ' + turn.search.resultCount + ' 条');
+  parts.push('抓取成功 ' + turn.fetchStats.ok + ' 条');
+  parts.push('失败 ' + turn.fetchStats.failed + ' 条');
+  parts.push('图片 ' + turn.images.length + ' 张');
+  console.log(GRAY + '—— ' + parts.join(' · ') + RESET);
+}
+
 async function handleChat(question: string): Promise<void> {
   const turn = await runAgentTurn(question);
 
@@ -34,7 +59,14 @@ async function handleChat(question: string): Promise<void> {
 
   if (turn.search) {
     console.log(
-      GREEN + '▶ web-search · ' + turn.search.durationMs + ' ms · ' + turn.search.resultCount + ' 条结果 · ' + turn.search.provider + RESET,
+      GREEN +
+        '▶ web-search · ' +
+        turn.search.durationMs +
+        ' ms · ' +
+        turn.search.resultCount +
+        ' 条结果 · ' +
+        turn.search.provider +
+        RESET,
     );
   }
 
@@ -42,7 +74,18 @@ async function handleChat(question: string): Promise<void> {
     console.log(GREEN + '● web-fetch ' + JSON.stringify({ url: turn.fetches.map((f) => f.url) }) + RESET);
     for (const f of turn.fetches) {
       if (f.ok) {
-        console.log(GREEN + '▶ web-fetch · ' + f.durationMs + ' ms · ' + f.chars + ' 字 · ' + f.url + RESET);
+        console.log(
+          GREEN +
+            '▶ web-fetch · ' +
+            f.durationMs +
+            ' ms · ' +
+            f.chars +
+            ' 字 · ' +
+            f.images.length +
+            ' 图 · ' +
+            f.url +
+            RESET,
+        );
       } else {
         console.log(RED + '▶ web-fetch 失败 · ' + f.url + ' · ' + (f.error ?? '') + RESET);
       }
@@ -52,6 +95,8 @@ async function handleChat(question: string): Promise<void> {
   line();
   console.log(turn.answer);
   line();
+  printStats(turn);
+  printImages(turn.images);
   console.log('');
 }
 
@@ -74,13 +119,18 @@ async function handleFetch(url: string): Promise<void> {
   console.log(GREEN + '● web-fetch ' + JSON.stringify({ url }) + RESET);
   const startedAt = Date.now();
   const page = await deepseekSearch.fetchPage(url);
-  console.log(GREEN + '▶ web-fetch · ' + (Date.now() - startedAt) + ' ms · ' + page.content.length + ' 字' + RESET);
+  const images = extractImages(page.content, url);
+  console.log(
+    GREEN + '▶ web-fetch · ' + (Date.now() - startedAt) + ' ms · ' + page.content.length + ' 字 · ' + images.length + ' 图' + RESET,
+  );
   line();
   console.log('标题：' + page.title);
   console.log('');
   console.log(page.content.slice(0, 1500));
   console.log('');
   line();
+  printImages(images);
+  console.log('');
 }
 
 async function main(): Promise<void> {

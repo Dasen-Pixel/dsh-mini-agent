@@ -1,14 +1,21 @@
 import { config } from '../config';
 import { chatText } from './llm';
-import { deepseekSearch, type SearchResult, type FetchedPage } from './search';
+import {
+  deepseekSearch,
+  extractImages,
+  fetchHtmlImages,
+  type SearchResult,
+  type FetchedPage,
+} from './search';
 
 /** 复刻 dsh 的作答规则 */
 const SYSTEM_PROMPT = [
   '你是一个基于网页搜索的问答助手。回答规则：',
   '1. 优先依据「搜索结果」与「网页正文」回答问题，引用来源时用 [1] [2]… 标注。',
-  '2. 如果资料中没有与问题相关的内容，先说明「未检索到有效资料」，再基于你自己的知识回答。',
-  '3. 回答要简洁、结构化，多条目使用列表。',
-  '4. 不要编造搜索结果中不存在的链接、数据或结论。',
+  '2. 如果搜索引擎有结果但网页抓取失败，必须说明「网页抓取失败，只能依据摘要」，不要笼统说「未检索到资料」。',
+  '3. 只有当搜索结果本身与问题无关时，才说明「未检索到有效资料」，再基于你自己的知识回答。',
+  '4. 回答要简洁、结构化，多条目使用列表。',
+  '5. 不要编造搜索结果中不存在的链接、数据或结论。',
 ].join('\n');
 
 /** 第一段：让模型自己判断要不要联网、搜什么、要不要抓正文（复刻 dsh 的 tool 决策） */
@@ -20,6 +27,7 @@ const PLAN_PROMPT = [
   '- 需要最新信息、事实核查、具体数据、人名/产品/版本号时，needSearch 为 true。',
   '- 纯闲聊、纯代码改写、纯主观建议时，needSearch 为 false。',
   '- 需要对网页做深度阅读（要细节、要原文、要对比）时 needFetch 为 true，fetchCount 取 1~3。',
+  '- 如果问题想要「图片/效果图/截图/实拍图」，needFetch 必须为 true：图片直链只存在于网页正文里，必须抓正文。',
   '- query 控制在 30 字以内，保留原问题的关键实体。',
 ].join('\n');
 
@@ -44,7 +52,13 @@ export interface FetchMeta {
   chars: number;
   durationMs: number;
   ok: boolean;
+  images: string[];
   error?: string;
+}
+
+export interface FetchStats {
+  ok: number;
+  failed: number;
 }
 
 export interface AgentTurn {
@@ -53,11 +67,15 @@ export interface AgentTurn {
   plan: Plan;
   search: SearchMeta | null;
   fetches: FetchMeta[];
+  fetchStats: FetchStats;
+  /** 本轮抓到的图片直链（去重后的汇总，最多 MAX_IMAGES 张） */
+  images: string[];
 }
 
 const DEFAULT_RESULT_COUNT = 5;
 const MAX_FETCH_PER_TURN = 3;
 const MAX_PAGE_CHARS = 3000;
+const MAX_IMAGES = 8;
 
 function truncate(text: string, max: number): string {
   return text.length > max ? text.slice(0, max) + '…' : text;
@@ -97,7 +115,12 @@ export async function planQuestion(question: string): Promise<Plan> {
   }
 }
 
-function buildUserPrompt(question: string, results: SearchResult[], pages: FetchedPage[]): string {
+function buildUserPrompt(
+  question: string,
+  results: SearchResult[],
+  pages: FetchedPage[],
+  failed: FetchMeta[],
+): string {
   const lines: string[] = ['用户问题：' + question];
 
   if (results.length === 0) {
@@ -117,6 +140,14 @@ function buildUserPrompt(question: string, results: SearchResult[], pages: Fetch
     });
   }
 
+  if (failed.length > 0) {
+    lines.push('抓取失败的网页（站点可能反爬，正文不可用，只能依据摘要）：');
+    for (const f of failed) {
+      lines.push('- ' + f.url + '（' + (f.error ?? '未知错误') + '）');
+    }
+    lines.push('');
+  }
+
   return lines.join('\n');
 }
 
@@ -128,7 +159,7 @@ export interface RunAgentOptions {
 }
 
 /**
- * 两段式 agent 循环：规划 → 搜索 → 按需抓取正文 → 生成带来源的回答。
+ * 两段式 agent 循环：规划 → 搜索 → 按需并发抓取正文 → 生成带来源的回答。
  */
 export async function runAgentTurn(
   question: string,
@@ -138,7 +169,7 @@ export async function runAgentTurn(
     ? {
         ...fallbackPlan(question),
         needFetch: options.forceFetch === true,
-        fetchCount: options.forceFetch === true ? 2 : 0,
+        fetchCount: options.forceFetch === true ? 3 : 0,
       }
     : await planQuestion(question);
 
@@ -160,40 +191,80 @@ export async function runAgentTurn(
 
   const pages: FetchedPage[] = [];
   const fetches: FetchMeta[] = [];
+  const failed: FetchMeta[] = [];
+  const imageSet = new Set<string>();
 
   if (plan.needFetch && results.length > 0) {
     const targets = results.slice(0, plan.fetchCount);
-    for (const item of targets) {
-      const startedAt = Date.now();
-      try {
-        const page = await deepseekSearch.fetchPage(item.url);
-        pages.push(page);
-        fetches.push({
-          url: item.url,
-          title: page.title,
-          chars: page.content.length,
-          durationMs: Date.now() - startedAt,
-          ok: true,
-        });
-      } catch (err) {
-        fetches.push({
-          url: item.url,
-          title: item.title,
-          chars: 0,
-          durationMs: Date.now() - startedAt,
-          ok: false,
-          error: err instanceof Error ? err.message : String(err),
-        });
+
+    // 并发抓取：最多 3 条，同时发出，整体耗时≈最慢的一条
+    const outcomes = await Promise.all(
+      targets.map(async (item): Promise<{ meta: FetchMeta; page: FetchedPage | null }> => {
+        const startedAt = Date.now();
+        try {
+          const page = await deepseekSearch.fetchPage(item.url);
+          // 先尝试从正文 Markdown 提取；上游常把图片链接净化掉，此时再抓原始 HTML 兜底
+          let images = extractImages(page.content, item.url);
+          if (images.length === 0) {
+            try {
+              images = await fetchHtmlImages(item.url);
+            } catch {
+              images = [];
+            }
+          }
+          return {
+            page,
+            meta: {
+              url: item.url,
+              title: page.title,
+              chars: page.content.length,
+              durationMs: Date.now() - startedAt,
+              ok: true,
+              images,
+            },
+          };
+        } catch (err) {
+          return {
+            page: null,
+            meta: {
+              url: item.url,
+              title: item.title,
+              chars: 0,
+              durationMs: Date.now() - startedAt,
+              ok: false,
+              images: [],
+              error: err instanceof Error ? err.message : String(err),
+            },
+          };
+        }
+      }),
+    );
+
+    // 按原顺序回写，日志顺序与搜索结果一致
+    for (const outcome of outcomes) {
+      fetches.push(outcome.meta);
+      if (outcome.page) {
+        pages.push(outcome.page);
+        for (const img of outcome.meta.images) imageSet.add(img);
+      } else {
+        failed.push(outcome.meta);
       }
     }
   }
 
   const answer = await chatText(
-    [{ role: 'user', content: buildUserPrompt(question, results, pages) }],
+    [{ role: 'user', content: buildUserPrompt(question, results, pages, failed) }],
     SYSTEM_PROMPT,
   );
 
-  return { answer, model: config.llm.model, plan, search, fetches };
+  const fetchStats: FetchStats = {
+    ok: fetches.filter((f) => f.ok).length,
+    failed: fetches.filter((f) => !f.ok).length,
+  };
+
+  const images = Array.from(imageSet).slice(0, MAX_IMAGES);
+
+  return { answer, model: config.llm.model, plan, search, fetches, fetchStats, images };
 }
 
 /** 兼容旧调用方：固定「先搜索 → 再回答」 */
