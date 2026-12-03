@@ -9,7 +9,9 @@
     "build": "tsc",
     "start": "node dist/server.js",
     "lint": "eslint .",
-    "format": "prettier --write ."
+    "format": "prettier --write .",
+    "ask": "tsx src/cli.ts",
+    "search": "tsx src/cli.ts /search"
   },
   "license": "MIT",
   "dependencies": {
