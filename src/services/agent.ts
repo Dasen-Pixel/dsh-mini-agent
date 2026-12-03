@@ -72,6 +72,16 @@ export interface AgentTurn {
   images: string[];
 }
 
+/** Agent 各阶段事件，供 CLI 驱动加载动画切换阶段文案 */
+export type AgentEvent =
+  | { type: 'plan:start' }
+  | { type: 'plan:done'; plan: Plan }
+  | { type: 'search:start'; query: string }
+  | { type: 'search:done'; meta: SearchMeta }
+  | { type: 'fetch:start'; count: number }
+  | { type: 'fetch:done'; meta: FetchMeta }
+  | { type: 'answer:start' };
+
 const DEFAULT_RESULT_COUNT = 5;
 const MAX_FETCH_PER_TURN = 3;
 const MAX_PAGE_CHARS = 3000;
@@ -156,6 +166,8 @@ export interface RunAgentOptions {
   forceSearch?: boolean;
   /** 强制抓取正文 */
   forceFetch?: boolean;
+  /** 阶段事件回调，用于驱动 CLI 加载动画 */
+  onEvent?: (e: AgentEvent) => void;
 }
 
 /**
@@ -165,18 +177,26 @@ export async function runAgentTurn(
   question: string,
   options: RunAgentOptions = {},
 ): Promise<AgentTurn> {
-  const plan: Plan = options.forceSearch
-    ? {
-        ...fallbackPlan(question),
-        needFetch: options.forceFetch === true,
-        fetchCount: options.forceFetch === true ? 3 : 0,
-      }
-    : await planQuestion(question);
+  const emit = options.onEvent ?? (() => undefined);
+
+  let plan: Plan;
+  if (options.forceSearch) {
+    plan = {
+      ...fallbackPlan(question),
+      needFetch: options.forceFetch === true,
+      fetchCount: options.forceFetch === true ? 3 : 0,
+    };
+  } else {
+    emit({ type: 'plan:start' });
+    plan = await planQuestion(question);
+    emit({ type: 'plan:done', plan });
+  }
 
   let search: SearchMeta | null = null;
   const results: SearchResult[] = [];
 
   if (plan.needSearch) {
+    emit({ type: 'search:start', query: plan.query });
     const startedAt = Date.now();
     const list = await deepseekSearch.search({ query: plan.query, count: DEFAULT_RESULT_COUNT });
     results.push(...list);
@@ -187,6 +207,7 @@ export async function runAgentTurn(
       durationMs: Date.now() - startedAt,
       results: list,
     };
+    emit({ type: 'search:done', meta: search });
   }
 
   const pages: FetchedPage[] = [];
@@ -196,6 +217,7 @@ export async function runAgentTurn(
 
   if (plan.needFetch && results.length > 0) {
     const targets = results.slice(0, plan.fetchCount);
+    emit({ type: 'fetch:start', count: targets.length });
 
     // 并发抓取：最多 3 条，同时发出，整体耗时≈最慢的一条
     const outcomes = await Promise.all(
@@ -243,6 +265,7 @@ export async function runAgentTurn(
     // 按原顺序回写，日志顺序与搜索结果一致
     for (const outcome of outcomes) {
       fetches.push(outcome.meta);
+      emit({ type: 'fetch:done', meta: outcome.meta });
       if (outcome.page) {
         pages.push(outcome.page);
         for (const img of outcome.meta.images) imageSet.add(img);
@@ -252,6 +275,7 @@ export async function runAgentTurn(
     }
   }
 
+  emit({ type: 'answer:start' });
   const answer = await chatText(
     [{ role: 'user', content: buildUserPrompt(question, results, pages, failed) }],
     SYSTEM_PROMPT,
