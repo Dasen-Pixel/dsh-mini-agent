@@ -11,6 +11,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { config } from './config';
 import { runAgentTurn, type AgentEvent } from './services/agent';
 import { chatOpenAI, type ChatFn } from './services/llm';
 import { redact, registerSecret, sanitizeUrl } from './utils';
@@ -68,7 +69,7 @@ function parseArgs(argv: string[]): BenchArgs {
     key: flags.get('key') ?? '',
     work: flags.get('work') ?? '',
     outputs: flags.get('outputs') ?? '',
-    model: flags.get('model') || process.env.BENCH_MODEL || 'deepseek-chat',
+    model: flags.get('model') || config.bench.model,
     question: rest.join(' ').trim(),
   };
 }
@@ -85,6 +86,13 @@ function extractPromptImages(prompt: string): string[] {
   while ((m = urlRe.exec(prompt)) !== null) found.add(m[0]);
 
   return Array.from(found);
+}
+
+/** 题目是否明确要图：只有要图才额外抓原始 HTML 找图片直链 */
+function needsImages(prompt: string): boolean {
+  return /图片|配图|照片|实拍|截图|截屏|画面|海报|logo|图标|image|photo|picture|screenshot/i.test(
+    prompt,
+  );
 }
 
 /** 把题目压成检索词：去掉图片、链接与客套话 */
@@ -142,12 +150,19 @@ async function main(): Promise<void> {
   const promptImages = extractPromptImages(args.question);
   const query = buildQuery(args.question);
 
+  // 榜单按输入 / 输出 token 排序，这里把真实用量记下来，方便逐题调优
+  const usage = { prompt: 0, completion: 0 };
+
   const llm: ChatFn = (messages, system) =>
     chatOpenAI(messages, system, {
       baseUrl: args.baseUrl,
       apiKey: args.key,
       model: args.model,
-      maxTokens: 1200,
+      maxTokens: 700,
+      onUsage: (u) => {
+        usage.prompt += u.prompt;
+        usage.completion += u.completion;
+      },
     });
 
   // 把检索动作如实写进 trace：评测会同时校验结果准确性与轨迹合规性
@@ -160,6 +175,7 @@ async function main(): Promise<void> {
             query: event.meta.query,
             provider: event.meta.provider,
             results: event.meta.resultCount,
+            raw: event.meta.rawCount,
             ms: event.meta.durationMs,
           }),
       );
@@ -183,14 +199,20 @@ async function main(): Promise<void> {
     llm,
     skipPlan: true,
     queryHint: query,
+    // 抓取量保持宽裕：爬得多不吃 token，喂进去的才吃
     defaultFetchCount: 3,
     maxResults: 5,
-    maxPageChars: 3000,
-    maxSnippetChars: 500,
+    maxPageChars: 4000,
+    // 慢站硬上限 6s：一条挂死不能拖垮整题耗时
+    fetchTimeoutMs: 6000,
+    needImages: needsImages(args.question),
+    // 真正决定输入 token 的是这一项：多篇合计只喂 1600 字的精选段落
+    passageChars: 1600,
+    maxSnippetChars: 300,
     images: promptImages,
     onEvent,
     extraSystem:
-      '本题为自动评测：第一行必须是可直接比对的最终答案（数值、名称或一句结论），不要复述问题；依据最多 3 条，不要输出链接清单。',
+      '自动评测：第一行只写可直接比对的最终答案，不要解释、不要复述问题；依据最多 2 条。',
   });
 
   const answer = turn.answer.trim();
@@ -211,6 +233,8 @@ async function main(): Promise<void> {
       fetchFailed: turn.fetchStats.failed,
       promptImages: promptImages.length,
       answerChars: answer.length,
+      promptTokens: usage.prompt,
+      completionTokens: usage.completion,
       outputs,
     };
     fs.writeFileSync(
@@ -218,7 +242,9 @@ async function main(): Promise<void> {
       JSON.stringify(meta, null, 2),
       'utf8',
     );
-    process.stderr.write(`[bench] 完成，总耗时 ${Date.now() - startedAt}ms\n`);
+    process.stderr.write(
+      `[bench] 完成 ${Date.now() - startedAt}ms · in ${usage.prompt} / out ${usage.completion} tokens\n`,
+    );
   }
 
   process.exitCode = 0;

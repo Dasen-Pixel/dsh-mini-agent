@@ -98,6 +98,8 @@ export interface OpenAIEndpoint {
   /** 输出上限，直接决定输出 token 成本 */
   maxTokens?: number;
   timeoutMs?: number;
+  /** 每次调用后的用量回调，用于统计输入 / 输出 token */
+  onUsage?: (usage: { prompt: number; completion: number }) => void;
 }
 
 interface OpenAIChoice {
@@ -168,6 +170,12 @@ export async function chatOpenAI(
         headers: { Authorization: `Bearer ${apiKey}` },
         timeout: endpoint.timeoutMs ?? LLM_TIMEOUT,
       });
+      if (res.usage) {
+        endpoint.onUsage?.({
+          prompt: res.usage.prompt_tokens ?? 0,
+          completion: res.usage.completion_tokens ?? 0,
+        });
+      }
       const text = extractOpenAIText(res).trim();
       if (!text) throw new Error('模型返回内容为空');
       return text;

@@ -8,31 +8,28 @@ import {
   type FetchedPage,
 } from './search';
 import { fetchPageWithCookie } from './fetcher';
+import { compressPages, dedupeResults, type PassageSource } from './context';
 
-/** 复刻 dsh 的作答规则 */
+/**
+ * 复刻 dsh 的作答规则。
+ * 提示词本身也计入输入 token，所以只保留真正影响输出格式的约束。
+ */
 const SYSTEM_PROMPT = [
-  '你是一个基于网页搜索的问答助手。回答规则：',
-  '1. 优先依据「搜索结果」与「网页正文」回答问题，引用来源时用 [1] [2]… 标注。',
-  '2. 第一行先给出最终答案本身（数值、名称或一句结论），不要复述问题。',
-  '3. 正文与摘要都已充分提供，请尽量从原文提取具体事实、数字、时间与名称，不要泛泛而谈。',
-  '4. 如果搜索引擎有结果但网页抓取失败，可依据其搜索摘要作答，并说明「网页正文抓取失败，依据摘要」，不要笼统说「未检索到资料」。',
-  '5. 只有当搜索结果本身与问题无关时，才说明「未检索到有效资料」，再基于你自己的知识回答。',
-  '6. 回答要简洁且结构化，依据不超过 3 条，不要输出链接清单。',
-  '7. 不要编造搜索结果中不存在的链接、数据或结论。',
+  '你是网页检索问答助手。',
+  '1. 第一行先给最终答案本身（数值、名称或一句结论），不要复述问题。',
+  '2. 依据「搜索结果」与「网页正文」作答，引用用 [1][2] 标注，依据不超过 3 条，不要输出链接清单。',
+  '3. 正文是从原文抽出的相关段落；某条抓取失败时可用其摘要作答，不要笼统说「未检索到资料」。',
+  '4. 只有搜索结果与问题无关时，才说明「未检索到有效资料」并基于常识回答。',
+  '5. 不要编造不存在的链接、数据或结论。',
 ].join('\n');
 
 /** 第一段：让模型自己判断要不要联网、搜什么、要不要抓正文（复刻 dsh 的 tool 决策） */
 const PLAN_PROMPT = [
-  '你是检索规划器。根据用户问题，判断是否需要联网搜索。',
-  '只输出一行 JSON，不要 markdown 代码块，不要任何解释：',
-  '{"needSearch":true,"query":"搜索关键词","needFetch":true,"fetchCount":2}',
-  '规则：',
-  '- 需要最新信息、事实核查、具体数据、人名/产品/版本号时，needSearch 为 true。',
-  '- 纯闲聊、纯代码改写、纯主观建议时，needSearch 为 false。',
-  '- 事实类、解释类（为什么/是什么/怎么来的）、榜单、数据、对比类问题，needFetch 默认 true，fetchCount 取 3：只有拿到网页正文，才能给出准确、可引用的答案。',
-  '- 只有纯闲聊、纯写作、纯代码改写才把 needFetch 设为 false。',
-  '- 如果问题想要「图片/效果图/截图/实拍图」，needFetch 必须为 true：图片直链只存在于网页正文里，必须抓正文。',
-  '- query 控制在 30 字以内，保留原问题的关键实体。',
+  '你是检索规划器。只输出一行 JSON，不要代码块与解释：',
+  '{"needSearch":true,"query":"关键词","needFetch":true,"fetchCount":2}',
+  '- 需最新信息、事实、数据、人名/产品/版本号 → needSearch 为 true；纯闲聊/纯写作/纯代码改写 → false。',
+  '- 事实、解释、榜单、数据、对比、要图片 → needFetch 为 true，fetchCount 取 3（图片直链只在正文里）。',
+  '- query 30 字以内，保留关键实体。',
 ].join('\n');
 
 export interface Plan {
@@ -45,7 +42,10 @@ export interface Plan {
 export interface SearchMeta {
   query: string;
   provider: string;
+  /** 实际采纳条数（已去重） */
   resultCount: number;
+  /** 上游原始返回条数 */
+  rawCount: number;
   durationMs: number;
   results: SearchResult[];
 }
@@ -92,14 +92,46 @@ export type AgentEvent =
 
 const DEFAULT_RESULT_COUNT = 8;
 const MAX_FETCH_PER_TURN = 4;
-/** 正文上下文上限：抓取内容要尽量充分披露给模型，才能基于原文准确作答 */
+/** 单页正文字数上限（仅在无法按句抽取时的兜底截断） */
 const MAX_PAGE_CHARS = 6000;
+/** 喂给模型的正文精选总预算（多篇合计），演示版给得宽裕 */
+const DEFAULT_PASSAGE_CHARS = 4000;
 const MAX_IMAGES = 8;
 /** 摘要上下文上限（搜索结果自带的摘要/正文片段） */
-const MAX_SNIPPET_CHARS = 800;
+const MAX_SNIPPET_CHARS = 500;
+/** 单条抓取的硬上限：慢站会挂死几十秒，拖垮总耗时 */
+const DEFAULT_FETCH_TIMEOUT = 12_000;
 
 function truncate(text: string, max: number): string {
   return text.length > max ? text.slice(0, max) + '…' : text;
+}
+
+/**
+ * 给单条抓取加硬上限。
+ * 超时就当作抓取失败继续往下走 —— 少一条正文只损失一点召回，挂死则整题耗时崩盘。
+ */
+function withTimeout<T>(task: Promise<T>, ms: number, fallback: () => T): Promise<T> {
+  return new Promise<T>((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve(fallback());
+    }, ms);
+    task
+      .then((value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      })
+      .catch(() => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(fallback());
+      });
+  });
 }
 
 function fallbackPlan(question: string): Plan {
@@ -140,15 +172,15 @@ export async function planQuestion(question: string, chat: ChatFn = chatText): P
 function buildUserPrompt(
   question: string,
   results: SearchResult[],
-  pages: FetchedPage[],
+  pages: PassageSource[],
   failed: FetchMeta[],
-  maxPageChars: number,
   maxSnippetChars: number,
+  passageChars: number,
 ): string {
-  const lines: string[] = ['用户问题：' + question];
+  const lines: string[] = ['问题：' + question];
 
   if (results.length === 0) {
-    lines.push('', '搜索结果：无任何结果。');
+    lines.push('', '搜索结果：无。');
   } else {
     lines.push('', '搜索结果：');
     results.forEach((r, i) => {
@@ -156,24 +188,21 @@ function buildUserPrompt(
         r.summary || r.snippet || r.content || '(无摘要)',
         maxSnippetChars,
       );
-      lines.push('[' + (i + 1) + '] ' + r.title, 'URL: ' + r.url, '摘要: ' + body, '');
+      lines.push('[' + (i + 1) + '] ' + r.title + ' | ' + r.url, '摘要: ' + body, '');
     });
   }
 
   if (pages.length > 0) {
-    lines.push('网页正文（已抓取）：');
-    pages.forEach((p, i) => {
-      lines.push('[正文' + (i + 1) + '] ' + p.title, truncate(p.content, maxPageChars), '');
-    });
+    // 只喂「答案所在段落」，不喂整篇：输入 token 降一个量级，准确率基本不动
+    lines.push('网页正文（按问题抽取的相关段落）：');
+    lines.push(compressPages(pages, question, passageChars), '');
   }
 
   if (failed.length > 0) {
-    lines.push('抓取失败的网页（站点可能反爬或需要登录，正文不可用）：');
+    lines.push('抓取失败的网页（正文不可用，仅摘要可用）：');
     for (const f of failed) {
       lines.push('- ' + f.url + '（' + (f.error ?? '未知错误') + '）');
-      if (f.fallbackText) {
-        lines.push('  该链接在搜索结果中的摘要（可作为依据）：' + f.fallbackText);
-      }
+      if (f.fallbackText) lines.push('  摘要：' + f.fallbackText);
     }
     lines.push('');
   }
@@ -198,10 +227,16 @@ export interface RunAgentOptions {
   defaultFetchCount?: number;
   /** 搜索结果条数 */
   maxResults?: number;
-  /** 单页正文字数上限 */
+  /** 单页正文字数上限（兜底截断用） */
   maxPageChars?: number;
-  /** 单条摘要字数上限 */
+  /** 正文精选的总字符预算（多篇合计） */
+  passageChars?: number;
+  /** 摘要字数上限 */
   maxSnippetChars?: number;
+  /** 单条抓取硬超时（毫秒） */
+  fetchTimeoutMs?: number;
+  /** 题目是否要图片：只有要图时，才额外抓原始 HTML 找图（多一次请求，费时） */
+  needImages?: boolean;
   /** 多模态输入：题目附带的图片直链 */
   images?: string[];
   /** 追加到系统提示词末尾的额外约束 */
@@ -218,8 +253,11 @@ export async function runAgentTurn(
   const emit = options.onEvent ?? (() => undefined);
   const chat: ChatFn = options.llm ?? chatText;
   const maxResults = options.maxResults ?? DEFAULT_RESULT_COUNT;
-  const maxPageChars = options.maxPageChars ?? MAX_PAGE_CHARS;
   const maxSnippetChars = options.maxSnippetChars ?? MAX_SNIPPET_CHARS;
+  const passageChars = options.passageChars ?? DEFAULT_PASSAGE_CHARS;
+  const maxPageChars = options.maxPageChars ?? MAX_PAGE_CHARS;
+  const fetchTimeoutMs = options.fetchTimeoutMs ?? DEFAULT_FETCH_TIMEOUT;
+  const needImages = options.needImages === true;
   const images = (options.images ?? []).filter(Boolean);
 
   let plan: Plan;
@@ -244,7 +282,7 @@ export async function runAgentTurn(
   }
 
   let search: SearchMeta | null = null;
-  const results: SearchResult[] = [];
+  let results: SearchResult[] = [];
 
   if (plan.needSearch) {
     emit({ type: 'search:start', query: plan.query });
@@ -264,18 +302,21 @@ export async function runAgentTurn(
       });
     }
 
-    results.push(...list);
+    const rawCount = list.length;
+    // 同链接、同稿件重复的转载稿只留一条：省下的是真金白银的输入 token
+    results = dedupeResults(list);
     search = {
       query: plan.query,
       provider: 'deepseek',
-      resultCount: list.length,
+      resultCount: results.length,
+      rawCount,
       durationMs: Date.now() - startedAt,
-      results: list,
+      results,
     };
     emit({ type: 'search:done', meta: search });
   }
 
-  const pages: FetchedPage[] = [];
+  const pages: PassageSource[] = [];
   const fetches: FetchMeta[] = [];
   const failed: FetchMeta[] = [];
   const imageSet = new Set<string>();
@@ -284,73 +325,99 @@ export async function runAgentTurn(
     const targets = results.slice(0, plan.fetchCount);
     emit({ type: 'fetch:start', count: targets.length });
 
-    // 并发抓取：同时发出，整体耗时≈最慢的一条
+    // 并发抓取：同时发出，整体耗时≈最慢的一条；每条另有硬超时兜底
     const outcomes = await Promise.all(
-      targets.map(async (item): Promise<{ meta: FetchMeta; page: FetchedPage | null }> => {
-        const startedAt = Date.now();
-        let page: FetchedPage | null = null;
-        let via = 'deepseek';
-        let error = '';
+      targets.map(
+        async (
+          item,
+        ): Promise<{ meta: FetchMeta; page: FetchedPage | null }> => {
+          const startedAt = Date.now();
+          let page: FetchedPage | null = null;
+          let via = 'deepseek';
+          let error = '';
 
-        try {
-          page = await deepseekSearch.fetchPage(item.url);
-        } catch (primaryErr) {
-          try {
-            // 官方抓取失败：带上已保存的 Cookie 自建抓取兜底（应对抖音等需登录站点）
-            const fallback = await fetchPageWithCookie(item.url);
-            page = fallback;
-            via = fallback.via;
-          } catch (fallbackErr) {
-            error =
-              '官方抓取：' +
-              (primaryErr instanceof Error ? primaryErr.message : String(primaryErr)) +
-              '；兜底抓取：' +
-              (fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr));
-          }
-        }
-
-        if (page) {
-          // 先尝试从正文 Markdown 提取；上游常把图片链接净化掉，此时再抓原始 HTML 兜底
-          let images = extractImages(page.content, item.url);
-          if (images.length === 0) {
-            try {
-              images = await fetchHtmlImages(item.url);
-            } catch {
-              images = [];
-            }
-          }
-          return {
-            page,
+          const timeoutMeta = (): { meta: FetchMeta; page: null } => ({
             meta: {
               url: item.url,
-              title: page.title,
-              chars: page.content.length,
+              title: item.title,
+              chars: 0,
               durationMs: Date.now() - startedAt,
-              ok: true,
-              via,
-              images,
+              ok: false,
+              images: [],
+              error: `抓取超过 ${fetchTimeoutMs}ms，已跳过`,
+              fallbackText: truncate(
+                item.summary || item.snippet || item.content || '',
+                maxSnippetChars,
+              ),
             },
-          };
-        }
+            page: null,
+          });
 
-        return {
-          page: null,
-          meta: {
-            url: item.url,
-            title: item.title,
-            chars: 0,
-            durationMs: Date.now() - startedAt,
-            ok: false,
-            images: [],
-            error,
-            // 抓不到正文时，把搜索结果里的摘要留作上下文，避免模型无据可依
-            fallbackText: truncate(
-              item.summary || item.snippet || item.content || '',
-              maxSnippetChars,
-            ),
-          },
-        };
-      }),
+          const task = (async (): Promise<{ meta: FetchMeta; page: FetchedPage | null }> => {
+            try {
+              page = await deepseekSearch.fetchPage(item.url);
+            } catch (primaryErr) {
+              try {
+                // 官方抓取失败：带上已保存的 Cookie 自建抓取兜底（应对抖音等需登录站点）
+                const fallback = await fetchPageWithCookie(item.url);
+                page = fallback;
+                via = fallback.via;
+              } catch (fallbackErr) {
+                error =
+                  '官方抓取：' +
+                  (primaryErr instanceof Error ? primaryErr.message : String(primaryErr)) +
+                  '；兜底抓取：' +
+                  (fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr));
+              }
+            }
+
+            if (!page) {
+              return {
+                page: null,
+                meta: {
+                  url: item.url,
+                  title: item.title,
+                  chars: 0,
+                  durationMs: Date.now() - startedAt,
+                  ok: false,
+                  images: [],
+                  error,
+                  // 抓不到正文时，把搜索结果里的摘要留作上下文，避免模型无据可依
+                  fallbackText: truncate(
+                    item.summary || item.snippet || item.content || '',
+                    maxSnippetChars,
+                  ),
+                },
+              };
+            }
+
+            // 图片直链一般就在正文 Markdown 里；只有题目明确要图，才额外抓原始 HTML（多一次请求）
+            let pageImages = extractImages(page.content, item.url);
+            if (needImages && pageImages.length === 0) {
+              try {
+                pageImages = await fetchHtmlImages(item.url);
+              } catch {
+                pageImages = [];
+              }
+            }
+
+            return {
+              page: { title: page.title, content: page.content.slice(0, maxPageChars) },
+              meta: {
+                url: item.url,
+                title: page.title,
+                chars: page.content.length,
+                durationMs: Date.now() - startedAt,
+                ok: true,
+                via,
+                images: pageImages,
+              },
+            };
+          })();
+
+          return withTimeout(task, fetchTimeoutMs, timeoutMeta);
+        },
+      ),
     );
 
     // 按原顺序回写，日志顺序与搜索结果一致
@@ -358,7 +425,11 @@ export async function runAgentTurn(
       fetches.push(outcome.meta);
       emit({ type: 'fetch:done', meta: outcome.meta });
       if (outcome.page) {
-        pages.push(outcome.page);
+        pages.push({
+          title: outcome.page.title,
+          url: outcome.meta.url,
+          content: outcome.page.content,
+        });
         for (const img of outcome.meta.images) imageSet.add(img);
       } else {
         failed.push(outcome.meta);
@@ -373,8 +444,8 @@ export async function runAgentTurn(
     results,
     pages,
     failed,
-    maxPageChars,
     maxSnippetChars,
+    passageChars,
   );
   const system = options.extraSystem ? `${SYSTEM_PROMPT}\n${options.extraSystem}` : SYSTEM_PROMPT;
 
@@ -398,7 +469,15 @@ export async function runAgentTurn(
 
   const foundImages = Array.from(imageSet).slice(0, MAX_IMAGES);
 
-  return { answer, model: config.llm.model, plan, search, fetches, fetchStats, images: foundImages };
+  return {
+    answer,
+    model: config.llm.model,
+    plan,
+    search,
+    fetches,
+    fetchStats,
+    images: foundImages,
+  };
 }
 
 /** 兼容旧调用方：固定「先搜索 → 再回答」 */

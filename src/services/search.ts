@@ -38,7 +38,7 @@ export interface FetchedPage {
 /** 搜索上游较慢，给较宽松的超时 */
 const SEARCH_TIMEOUT = 20_000;
 /** 抓取单页给较短超时：反爬站点会长时间挂起，没必要等 30 秒 */
-const FETCH_TIMEOUT = 12_000;
+const FETCH_TIMEOUT = 6_000;
 /** 自行抓原始 HTML 提取图片时的超时 */
 const HTML_TIMEOUT = 10_000;
 
