@@ -32,3 +32,7 @@ Thumbs.db
 *.bak
 test_run.ts
 probe_html.ts
+
+# Harness Bench 运行时目录（中间文件 / 产物，不入库）
+tmp/
+bench-work/
