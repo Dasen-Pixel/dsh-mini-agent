@@ -2,6 +2,19 @@ import dotenv from 'dotenv';
 
 dotenv.config();
 
+/** 搜索后端名：deepseek = 官方 /v1/tools/search，agent2api = 自建网关的聚合搜索 */
+export type SearchBackend = 'deepseek' | 'agent2api';
+
+function parseBackends(raw: string | undefined): SearchBackend[] {
+  const defaults: SearchBackend[] = ['agent2api', 'deepseek'];
+  if (!raw) return defaults;
+  const list = raw
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter((s): s is SearchBackend => s === 'deepseek' || s === 'agent2api');
+  return list.length > 0 ? list : defaults;
+}
+
 /**
  * 集中管理环境变量，避免在代码各处散落 process.env 读取。
  * 密钥这类易变配置只放 home 目录的隐藏文件（.env），不进仓库。
@@ -12,6 +25,17 @@ export const config = {
   deepseek: {
     apiKey: process.env.DEEPSEEK_API_KEY ?? '',
     baseUrl: process.env.DEEPSEEK_BASE_URL ?? 'https://api.deepseek.com',
+  },
+  /** Agent2API 自建网关：聚合 Tavily / WorkBuddy 等搜索来源 */
+  agent2api: {
+    apiKey: process.env.A2A_API_KEY ?? '',
+    baseUrl: (process.env.A2A_BASE_URL ?? 'http://127.0.0.1:3065').replace(/\/+$/, ''),
+  },
+  /** 搜索后端编排：默认两路并行，任一路失败不影响出结果 */
+  search: {
+    backends: parseBackends(process.env.SEARCH_BACKENDS),
+    /** parallel = 并发取并集后去重；fallback = 按顺序取第一个有结果的 */
+    mode: (process.env.SEARCH_MODE ?? 'parallel') === 'fallback' ? 'fallback' : 'parallel',
   },
   llm: {
     apiKey: process.env.LLM_API_KEY ?? '',

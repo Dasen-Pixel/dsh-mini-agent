@@ -1,5 +1,6 @@
-import { config } from '../config';
+import { config, type SearchBackend } from '../config';
 import { http } from '../utils';
+import { a2aEnabled, a2aFetch, a2aFetchBlocked, a2aSearch } from './a2a';
 
 /** Search 接口返回的单条搜索结果（字段与官方文档一致） */
 export interface SearchResult {
@@ -175,3 +176,170 @@ export const deepseekSearch = {
     }
   },
 };
+
+/* ------------------------------------------------------------------ *
+ * 多 search backend 融合
+ *
+ * 目标：同时问多家上游，只把「更好的那几条」喂给模型。
+ * 关键点是**不增加 token** —— 合并后总条数封顶在调用方要的条数，
+ * 而命中率靠「多路召回 + 倒数排名融合（RRF）」提升。
+ * ------------------------------------------------------------------ */
+
+/** 合并后的搜索结果 */
+export interface FusedSearch {
+  /** 融合、去重、排序后的结果，条数不超过请求的 count */
+  results: SearchResult[];
+  /** 各上游原始返回条数之和 */
+  rawCount: number;
+  /** 实际成功的上游名 */
+  providers: string[];
+  /** 失败的上游与原因，供日志排查 */
+  errors: string[];
+}
+
+/** 同一篇文章在不同上游可能带不同锚点/跟踪参数，归一化后才能判重 */
+function urlKey(url: string): string {
+  try {
+    const u = new URL(url);
+    u.hash = '';
+    for (const key of [...u.searchParams.keys()]) {
+      if (/^(utm_|spm|from|share|ref|referer|source)/i.test(key)) u.searchParams.delete(key);
+    }
+    const host = u.host.replace(/^www\./i, '').toLowerCase();
+    const path = u.pathname.replace(/\/+$/, '');
+    const query = u.searchParams.toString();
+    return host + path + (query ? '?' + query : '');
+  } catch {
+    return url;
+  }
+}
+
+/** 倒数排名融合的平滑常数，取检索领域常用的 60 */
+const RRF_K = 60;
+
+type BackendRun = { name: string; list: SearchResult[] };
+
+async function runBackend(
+  backend: SearchBackend,
+  query: string,
+  count: number,
+  question: string,
+): Promise<BackendRun> {
+  if (backend === 'agent2api') {
+    if (!a2aEnabled()) throw new Error('未配置 A2A_API_KEY');
+    return { name: 'agent2api', list: await a2aSearch([query], count) };
+  }
+  return {
+    name: 'deepseek',
+    list: await deepseekSearch.search({ query, count, ori_question: question }),
+  };
+}
+
+/**
+ * 多后端搜索：并发召回 → 判重合并 → RRF 排序 → 截断到 count 条。
+ * 任一路上游失败只记日志，不影响另一路出结果（融合不能变成单点）。
+ */
+export async function searchAcross(
+  query: string,
+  count: number,
+  question = query,
+): Promise<FusedSearch> {
+  const backends = config.search.backends;
+  const runs: BackendRun[] = [];
+  const errors: string[] = [];
+
+  if (config.search.mode === 'fallback') {
+    for (const backend of backends) {
+      try {
+        const run = await runBackend(backend, query, count, question);
+        if (run.list.length > 0) {
+          runs.push(run);
+          break;
+        }
+      } catch (err) {
+        errors.push(`${backend}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  } else {
+    const settled = await Promise.allSettled(
+      backends.map((backend) => runBackend(backend, query, count, question)),
+    );
+    settled.forEach((item, index) => {
+      if (item.status === 'fulfilled') {
+        runs.push(item.value);
+      } else {
+        const reason = item.reason;
+        errors.push(
+          `${backends[index]}: ${reason instanceof Error ? reason.message : String(reason)}`,
+        );
+      }
+    });
+  }
+
+  const rawCount = runs.reduce((sum, run) => sum + run.list.length, 0);
+
+  // 所有上游都空：用原始问题再走一遍（规划词偶尔过窄）
+  if (rawCount === 0 && query.trim() !== question.trim()) {
+    const retry = await searchAcross(question.slice(0, 60), count, question).catch(() => null);
+    if (retry && retry.results.length > 0) return retry;
+  }
+
+  const merged = new Map<string, { item: SearchResult; score: number }>();
+  for (const run of runs) {
+    run.list.forEach((item, rank) => {
+      const key = urlKey(item.url);
+      const gain = 1 / (RRF_K + rank + 1);
+      const existing = merged.get(key);
+      if (!existing) {
+        merged.set(key, { item, score: gain });
+        return;
+      }
+      existing.score += gain;
+      // 同一链接出现多次时保留信息量更大的那条（正文 > 摘要）
+      const richer =
+        (item.content?.length ?? 0) + (item.snippet?.length ?? 0) >
+        (existing.item.content?.length ?? 0) + (existing.item.snippet?.length ?? 0);
+      if (richer) existing.item = item;
+    });
+  }
+
+  const results = [...merged.values()]
+    .sort((a, b) => b.score - a.score)
+    .slice(0, count)
+    .map(({ item, score }) => ({ ...item, rerank_score: Number(score.toFixed(4)) }));
+
+  return {
+    results,
+    rawCount,
+    providers: runs.map((run) => run.name),
+    errors,
+  };
+}
+
+/**
+ * 多后端抓取：按配置顺序依次尝试 Agent2API / DeepSeek，
+ * 都失败时抛错，由调用方决定是否再用 Cookie 自建抓取兜底。
+ */
+export async function fetchPageAcross(url: string): Promise<FetchedPage & { via: string }> {
+  // agent2api 侧抓取若已熔断（上游只有账号型搜索来源），直接跳过，省掉一次必败的等待
+  const usable = config.search.backends.filter(
+    (b) => b !== 'agent2api' || (a2aEnabled() && a2aFetchBlocked() === null),
+  );
+  const order: SearchBackend[] = usable.length > 0 ? usable : ['deepseek'];
+  const errors: string[] = [];
+
+  for (const backend of order) {
+    try {
+      if (backend === 'agent2api') {
+        const page = await a2aFetch(url);
+        return { ...page, via: 'agent2api' };
+      }
+      const page = await deepseekSearch.fetchPage(url);
+      return { ...page, via: 'deepseek' };
+    } catch (err) {
+      errors.push(`${backend}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  throw new Error(errors.join('；'));
+}
+

@@ -1,9 +1,10 @@
 import { config } from '../config';
 import { chatText, type ChatFn, type ContentPart } from './llm';
 import {
-  deepseekSearch,
   extractImages,
   fetchHtmlImages,
+  fetchPageAcross,
+  searchAcross,
   type SearchResult,
   type FetchedPage,
 } from './search';
@@ -288,26 +289,14 @@ export async function runAgentTurn(
     emit({ type: 'search:start', query: plan.query });
     const startedAt = Date.now();
 
-    // 搜索偶发返回空：先用规划词搜，空则退回原始问题再搜一次，尽量别让上下文落空
-    let list = await deepseekSearch.search({
-      query: plan.query,
-      count: maxResults,
-      ori_question: question,
-    });
-    if (list.length === 0 && plan.query.trim() !== question.trim()) {
-      list = await deepseekSearch.search({
-        query: question.slice(0, 60),
-        count: maxResults,
-        ori_question: question,
-      });
-    }
-
-    const rawCount = list.length;
-    // 同链接、同稿件重复的转载稿只留一条：省下的是真金白银的输入 token
-    results = dedupeResults(list);
+    // 多后端并行召回 + 判重 + RRF 融合：命中率靠多路，token 靠合并后封顶
+    const fused = await searchAcross(plan.query, maxResults, question);
+    const rawCount = fused.rawCount;
+    // 再按标题做一次近似去重，转载稿只留一条
+    results = dedupeResults(fused.results);
     search = {
       query: plan.query,
-      provider: 'deepseek',
+      provider: fused.providers.join('+') || 'none',
       resultCount: results.length,
       rawCount,
       durationMs: Date.now() - startedAt,
@@ -355,7 +344,9 @@ export async function runAgentTurn(
 
           const task = (async (): Promise<{ meta: FetchMeta; page: FetchedPage | null }> => {
             try {
-              page = await deepseekSearch.fetchPage(item.url);
+              const primary = await fetchPageAcross(item.url);
+              via = primary.via;
+              page = { title: primary.title, content: primary.content };
             } catch (primaryErr) {
               try {
                 // 官方抓取失败：带上已保存的 Cookie 自建抓取兜底（应对抖音等需登录站点）
