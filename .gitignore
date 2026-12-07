@@ -36,3 +36,27 @@ probe_html.ts
 # Harness Bench 运行时目录（中间文件 / 产物，不入库）
 tmp/
 bench-work/
+
+# 家目录自身文件（/root 即仓库根，防止 git add -A 误提交凭据与缓存）
+.git-credentials
+.gitconfig
+.bashrc
+.bash_history
+.profile
+.lesshst
+.wget-hsts
+.pydistutils.cfg
+.config/
+.npm/
+.pip/
+.pypmdb/
+.snap/
+snap/
+.copilot/
+.dotnet/
+.rpmdb/
+.zaegis/
+.maegis/
+.~aegis/
+a2a-pkg/
+my-dsh/
