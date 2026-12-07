@@ -12,3 +12,4 @@ export const asyncHandler = (
 };
 
 export * from './httpClient';
+export * from './sanitize';

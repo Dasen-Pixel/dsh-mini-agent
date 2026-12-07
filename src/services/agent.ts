@@ -1,5 +1,5 @@
 import { config } from '../config';
-import { chatText } from './llm';
+import { chatText, type ChatFn, type ContentPart } from './llm';
 import {
   deepseekSearch,
   extractImages,
@@ -13,11 +13,12 @@ import { fetchPageWithCookie } from './fetcher';
 const SYSTEM_PROMPT = [
   '你是一个基于网页搜索的问答助手。回答规则：',
   '1. 优先依据「搜索结果」与「网页正文」回答问题，引用来源时用 [1] [2]… 标注。',
-  '2. 正文与摘要都已充分提供，请尽量从原文提取具体事实、数字、时间与名称，不要泛泛而谈。',
-  '3. 如果搜索引擎有结果但网页抓取失败，可依据其搜索摘要作答，并说明「网页正文抓取失败，依据摘要」，不要笼统说「未检索到资料」。',
-  '4. 只有当搜索结果本身与问题无关时，才说明「未检索到有效资料」，再基于你自己的知识回答。',
-  '5. 回答要简洁、结构化，多条目使用列表。',
-  '6. 不要编造搜索结果中不存在的链接、数据或结论。',
+  '2. 第一行先给出最终答案本身（数值、名称或一句结论），不要复述问题。',
+  '3. 正文与摘要都已充分提供，请尽量从原文提取具体事实、数字、时间与名称，不要泛泛而谈。',
+  '4. 如果搜索引擎有结果但网页抓取失败，可依据其搜索摘要作答，并说明「网页正文抓取失败，依据摘要」，不要笼统说「未检索到资料」。',
+  '5. 只有当搜索结果本身与问题无关时，才说明「未检索到有效资料」，再基于你自己的知识回答。',
+  '6. 回答要简洁且结构化，依据不超过 3 条，不要输出链接清单。',
+  '7. 不要编造搜索结果中不存在的链接、数据或结论。',
 ].join('\n');
 
 /** 第一段：让模型自己判断要不要联网、搜什么、要不要抓正文（复刻 dsh 的 tool 决策） */
@@ -127,9 +128,9 @@ function parsePlan(raw: string, question: string): Plan {
 }
 
 /** 第一段：模型自主决策（是否需要搜索 / 抓取） */
-export async function planQuestion(question: string): Promise<Plan> {
+export async function planQuestion(question: string, chat: ChatFn = chatText): Promise<Plan> {
   try {
-    const raw = await chatText([{ role: 'user', content: question }], PLAN_PROMPT);
+    const raw = await chat([{ role: 'user', content: question }], PLAN_PROMPT);
     return parsePlan(raw, question);
   } catch {
     return fallbackPlan(question);
@@ -141,6 +142,8 @@ function buildUserPrompt(
   results: SearchResult[],
   pages: FetchedPage[],
   failed: FetchMeta[],
+  maxPageChars: number,
+  maxSnippetChars: number,
 ): string {
   const lines: string[] = ['用户问题：' + question];
 
@@ -151,7 +154,7 @@ function buildUserPrompt(
     results.forEach((r, i) => {
       const body = truncate(
         r.summary || r.snippet || r.content || '(无摘要)',
-        MAX_SNIPPET_CHARS,
+        maxSnippetChars,
       );
       lines.push('[' + (i + 1) + '] ' + r.title, 'URL: ' + r.url, '摘要: ' + body, '');
     });
@@ -160,7 +163,7 @@ function buildUserPrompt(
   if (pages.length > 0) {
     lines.push('网页正文（已抓取）：');
     pages.forEach((p, i) => {
-      lines.push('[正文' + (i + 1) + '] ' + p.title, truncate(p.content, MAX_PAGE_CHARS), '');
+      lines.push('[正文' + (i + 1) + '] ' + p.title, truncate(p.content, maxPageChars), '');
     });
   }
 
@@ -183,8 +186,26 @@ export interface RunAgentOptions {
   forceSearch?: boolean;
   /** 强制抓取正文 */
   forceFetch?: boolean;
-  /** 阶段事件回调，用于驱动 CLI 加载动画 */
+  /** 阶段事件回调，用于驱动 CLI 加载动画 / 生成评测轨迹 */
   onEvent?: (e: AgentEvent) => void;
+  /** 自定义对话模型通道（Harness Bench 用 Runner 指定的接口） */
+  llm?: ChatFn;
+  /** 跳过规划调用，直接用 queryHint 搜索：省一次模型调用与一轮 token */
+  skipPlan?: boolean;
+  /** 跳过规划时使用的搜索词 */
+  queryHint?: string;
+  /** 跳过规划时的抓取条数（默认 2） */
+  defaultFetchCount?: number;
+  /** 搜索结果条数 */
+  maxResults?: number;
+  /** 单页正文字数上限 */
+  maxPageChars?: number;
+  /** 单条摘要字数上限 */
+  maxSnippetChars?: number;
+  /** 多模态输入：题目附带的图片直链 */
+  images?: string[];
+  /** 追加到系统提示词末尾的额外约束 */
+  extraSystem?: string;
 }
 
 /**
@@ -195,9 +216,22 @@ export async function runAgentTurn(
   options: RunAgentOptions = {},
 ): Promise<AgentTurn> {
   const emit = options.onEvent ?? (() => undefined);
+  const chat: ChatFn = options.llm ?? chatText;
+  const maxResults = options.maxResults ?? DEFAULT_RESULT_COUNT;
+  const maxPageChars = options.maxPageChars ?? MAX_PAGE_CHARS;
+  const maxSnippetChars = options.maxSnippetChars ?? MAX_SNIPPET_CHARS;
+  const images = (options.images ?? []).filter(Boolean);
 
   let plan: Plan;
-  if (options.forceSearch) {
+  if (options.skipPlan) {
+    plan = {
+      needSearch: true,
+      query: options.queryHint?.trim() || question.slice(0, 60),
+      needFetch: true,
+      fetchCount: Math.min(Math.max(options.defaultFetchCount ?? 2, 1), MAX_FETCH_PER_TURN),
+    };
+    emit({ type: 'plan:done', plan });
+  } else if (options.forceSearch) {
     plan = {
       ...fallbackPlan(question),
       needFetch: options.forceFetch === true,
@@ -205,7 +239,7 @@ export async function runAgentTurn(
     };
   } else {
     emit({ type: 'plan:start' });
-    plan = await planQuestion(question);
+    plan = await planQuestion(question, chat);
     emit({ type: 'plan:done', plan });
   }
 
@@ -219,13 +253,13 @@ export async function runAgentTurn(
     // 搜索偶发返回空：先用规划词搜，空则退回原始问题再搜一次，尽量别让上下文落空
     let list = await deepseekSearch.search({
       query: plan.query,
-      count: DEFAULT_RESULT_COUNT,
+      count: maxResults,
       ori_question: question,
     });
     if (list.length === 0 && plan.query.trim() !== question.trim()) {
       list = await deepseekSearch.search({
         query: question.slice(0, 60),
-        count: DEFAULT_RESULT_COUNT,
+        count: maxResults,
         ori_question: question,
       });
     }
@@ -250,7 +284,7 @@ export async function runAgentTurn(
     const targets = results.slice(0, plan.fetchCount);
     emit({ type: 'fetch:start', count: targets.length });
 
-    // 并发抓取：最多 3 条，同时发出，整体耗时≈最慢的一条
+    // 并发抓取：同时发出，整体耗时≈最慢的一条
     const outcomes = await Promise.all(
       targets.map(async (item): Promise<{ meta: FetchMeta; page: FetchedPage | null }> => {
         const startedAt = Date.now();
@@ -312,7 +346,7 @@ export async function runAgentTurn(
             // 抓不到正文时，把搜索结果里的摘要留作上下文，避免模型无据可依
             fallbackText: truncate(
               item.summary || item.snippet || item.content || '',
-              MAX_SNIPPET_CHARS,
+              maxSnippetChars,
             ),
           },
         };
@@ -333,19 +367,38 @@ export async function runAgentTurn(
   }
 
   emit({ type: 'answer:start' });
-  const answer = await chatText(
-    [{ role: 'user', content: buildUserPrompt(question, results, pages, failed) }],
-    SYSTEM_PROMPT,
+
+  const userPrompt = buildUserPrompt(
+    question,
+    results,
+    pages,
+    failed,
+    maxPageChars,
+    maxSnippetChars,
   );
+  const system = options.extraSystem ? `${SYSTEM_PROMPT}\n${options.extraSystem}` : SYSTEM_PROMPT;
+
+  const parts: ContentPart[] = [{ type: 'text', text: userPrompt }];
+  for (const url of images) parts.push({ type: 'image_url', image_url: { url } });
+  const content: string | ContentPart[] = images.length > 0 ? parts : userPrompt;
+
+  let answer: string;
+  try {
+    answer = await chat([{ role: 'user', content }], system);
+  } catch (err) {
+    if (images.length === 0) throw err;
+    // 受限模型可能不支持图片输入：退回纯文本再试一次，避免整题失败
+    answer = await chat([{ role: 'user', content: userPrompt }], system);
+  }
 
   const fetchStats: FetchStats = {
     ok: fetches.filter((f) => f.ok).length,
     failed: fetches.filter((f) => !f.ok).length,
   };
 
-  const images = Array.from(imageSet).slice(0, MAX_IMAGES);
+  const foundImages = Array.from(imageSet).slice(0, MAX_IMAGES);
 
-  return { answer, model: config.llm.model, plan, search, fetches, fetchStats, images };
+  return { answer, model: config.llm.model, plan, search, fetches, fetchStats, images: foundImages };
 }
 
 /** 兼容旧调用方：固定「先搜索 → 再回答」 */
