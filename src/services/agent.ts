@@ -479,6 +479,20 @@ export async function runAgentTurn(
     }
   }
 
+  // 搜索后端自带的正文（通常 2k 内）常常已包含官方公告的表格行，成本为零，先当补充证据。
+  // PDF 抓下来会丢中文标签，这类带标签的摘要正是补位的关键。
+  const extraPassages = results.filter((r) => (r.content || '').length >= 150).slice(0, 3);
+  for (const item of extraPassages) {
+    const content = (item.content || '').trim().slice(0, 1200);
+    if (!content) continue;
+    const idx = pages.findIndex((p) => p.url === item.url);
+    if (idx >= 0) {
+      if (content !== pages[idx].content) pages[idx].content += `\n\n${content}`;
+    } else {
+      pages.push({ title: item.title, url: item.url, content });
+    }
+  }
+
   emit({ type: 'answer:start' });
 
   const userPrompt = buildUserPrompt(

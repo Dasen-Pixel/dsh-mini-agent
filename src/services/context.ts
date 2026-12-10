@@ -198,6 +198,29 @@ export function compressPages(
       .filter(Boolean);
     blocks.push(`[正文${page + 1}] ${pages[page].title} (${pages[page].url})\n${lines.join('\n')}`);
   }
+
+  // 数字摘录：PDF（尤其财报）抽出来的标签常丢，只剩一行行数字。
+  // 这些行按关键词匹配不进正文，但对“金额/数量”类题是唯一证据，单独补一小块。
+  const numeric: string[] = [];
+  const numericBudget = 360;
+  let numericUsed = 0;
+  for (const page of pages) {
+    const candidates = page.content
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line.length > 2 && line.length <= 140)
+      .filter((line) => (line.match(/-?\d[\d,.]*/g) ?? []).length >= 2)
+      .filter((line) => !/^\d{1,3}$/.test(line));
+    for (const line of candidates) {
+      if (numericUsed + line.length > numericBudget) break;
+      numeric.push(line);
+      numericUsed += line.length + 1;
+    }
+    if (numericUsed + 40 > numericBudget) break;
+  }
+  if (numeric.length > 0) {
+    blocks.push(`[数字摘录] 来自正文表中含多个数字的行，标签可能缺失\n${numeric.join('\n')}`);
+  }
   return blocks.join('\n\n');
 }
 

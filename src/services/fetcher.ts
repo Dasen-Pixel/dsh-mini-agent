@@ -101,6 +101,13 @@ function extractTitle(html: string): string {
  */
 export async function fetchPageWithCookie(url: string): Promise<FetchedPage & { via: string }> {
   const cookie = cookieFor(url);
+
+  // PDF 直接按二进制读，再抽正文：财报、公告、白皮书的关键数字通常只在这里面
+  if (/\.pdf(?:$|[?#])/i.test(url)) {
+    const page = await fetchPdfText(url, cookie);
+    return { ...page, via: 'pdf' };
+  }
+
   const headers: Record<string, string> = {
     'User-Agent': BROWSER_UA,
     Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
@@ -118,4 +125,41 @@ export async function fetchPageWithCookie(url: string): Promise<FetchedPage & { 
     content: text,
     via: cookie ? 'cookie' : 'direct',
   };
+}
+
+/** 抓 PDF 并抽出文本（超过 maxPages 的部分不要，避免正文超长） */
+async function fetchPdfText(
+  url: string,
+  cookie: string,
+): Promise<{ title: string; content: string }> {
+  const res = await fetch(url, {
+    headers: {
+      'User-Agent': BROWSER_UA,
+      Accept: 'application/pdf,*/*',
+      ...(cookie ? { Cookie: cookie } : {}),
+    },
+    redirect: 'follow',
+    signal: AbortSignal.timeout(FETCH_TIMEOUT * 2),
+  });
+  if (!res.ok) throw new Error(`PDF 抓取失败 HTTP ${res.status}`);
+  const buf = Buffer.from(await res.arrayBuffer());
+  // pdf-parse v2 导出的是 PDFParse 类（旧版是函数），运行时按 CJS 载入，故这里不收类型
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const mod = require('pdf-parse') as {
+    PDFParse: new (opts: { data: Buffer }) => {
+      load: () => Promise<void>;
+      getText: () => Promise<{ text?: string; pages?: Array<{ text?: string }> }>;
+      destroy: () => Promise<void>;
+    };
+  };
+  const parser = new mod.PDFParse({ data: buf });
+  await parser.load();
+  const parsed = await parser.getText();
+  const text = (parsed.text ?? (parsed.pages ?? []).map((p) => p.text ?? '').join('\n'))
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  await parser.destroy();
+  if (text.length < 40) throw new Error('PDF 正文过短或为扫描件');
+  return { title: url.slice(-60), content: text.slice(0, 60_000) };
 }
