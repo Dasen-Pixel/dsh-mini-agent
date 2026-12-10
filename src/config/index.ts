@@ -21,8 +21,8 @@ const envFile = envCandidates.find((p) => {
 });
 if (envFile) dotenv.config({ path: envFile });
 
-/** 搜索后端名：deepseek = 官方 /v1/tools/search，agent2api = 自建网关的聚合搜索 */
-export type SearchBackend = 'deepseek' | 'agent2api';
+/** 搜索后端名：deepseek = 官方 /v1/tools/search，agent2api = 自建网关聚合，firecrawl = 带 markdown 正文的网页搜索 */
+export type SearchBackend = 'deepseek' | 'agent2api' | 'firecrawl';
 
 function parseBackends(raw: string | undefined): SearchBackend[] {
   const defaults: SearchBackend[] = ['agent2api', 'deepseek'];
@@ -30,7 +30,7 @@ function parseBackends(raw: string | undefined): SearchBackend[] {
   const list = raw
     .split(',')
     .map((s) => s.trim().toLowerCase())
-    .filter((s): s is SearchBackend => s === 'deepseek' || s === 'agent2api');
+    .filter((s): s is SearchBackend => s === 'deepseek' || s === 'agent2api' || s === 'firecrawl');
   return list.length > 0 ? list : defaults;
 }
 
@@ -55,6 +55,11 @@ export const config = {
     backends: parseBackends(process.env.SEARCH_BACKENDS),
     /** parallel = 并发取并集后去重；fallback = 按顺序取第一个有结果的 */
     mode: (process.env.SEARCH_MODE ?? 'parallel') === 'fallback' ? 'fallback' : 'parallel',
+  },
+  /** Firecrawl：搜索即带整页 markdown，财报表格这类“只有 PDF 里才有”的数字靠它 */
+  firecrawl: {
+    apiKey: process.env.FIRECRAWL_API_KEY ?? '',
+    baseUrl: (process.env.FIRECRAWL_BASE_URL ?? 'https://api.firecrawl.dev/v2').replace(/\/+$/, ''),
   },
   llm: {
     apiKey: process.env.LLM_API_KEY ?? '',

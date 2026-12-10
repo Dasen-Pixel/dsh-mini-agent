@@ -1,6 +1,7 @@
 import { config, type SearchBackend } from '../config';
 import { http } from '../utils';
 import { a2aEnabled, a2aFetch, a2aFetchBlocked, a2aSearch } from './a2a';
+import { firecrawlSearch } from './firecrawl';
 
 /** Search 接口返回的单条搜索结果（字段与官方文档一致） */
 export interface SearchResult {
@@ -228,6 +229,9 @@ async function runBackend(
   if (backend === 'agent2api') {
     if (!a2aEnabled()) throw new Error('未配置 A2A_API_KEY');
     return { name: 'agent2api', list: await a2aSearch([query], count) };
+  }
+  if (backend === 'firecrawl') {
+    return { name: 'firecrawl', list: await firecrawlSearch(query, count) };
   }
   return {
     name: 'deepseek',
