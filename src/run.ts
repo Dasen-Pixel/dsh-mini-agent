@@ -42,6 +42,22 @@ interface RunnerArgs {
 /** Runner 下发的开关 */
 const KNOWN_FLAGS = new Set(['baseurl', 'key', 'model']);
 
+/**
+ * 外层 exe 包装器会把原始 argv 写成 UTF-8 JSON 并设置 DSH_ARGV_FILE。
+ * 题干里可能含引号和换行，走命令行会经历多层转义，读文件最稳。
+ */
+function readArgvFromFile(): string[] | null {
+  const file = process.env.DSH_ARGV_FILE;
+  if (!file) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!Array.isArray(parsed)) return null;
+    return parsed.filter((v): v is string => typeof v === 'string');
+  } catch {
+    return null;
+  }
+}
+
 function parseArgs(argv: string[]): RunnerArgs {
   const flags = new Map<string, string>();
   const rest: string[] = [];
@@ -140,7 +156,7 @@ function collectOutputs(dir: string, startedAt: number, traceFile: string, answe
 
 async function main(): Promise<void> {
   const startedAt = Date.now();
-  const args = parseArgs(process.argv.slice(2));
+  const args = parseArgs(readArgvFromFile() ?? process.argv.slice(2));
 
   // 凭据一旦登记，后续所有日志与输出都会被替换成 ***
   registerSecret(args.key);
