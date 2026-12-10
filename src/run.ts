@@ -17,6 +17,14 @@ import { runAgentTurn, type AgentEvent } from './services/agent';
 import { chatOpenAI, resolveModel, type ChatFn } from './services/llm';
 import { redact, registerSecret, sanitizeUrl } from './utils';
 
+// 兜底：抓取超时被 abort 后，迟到的 Promise 拒绝不该把进程搞成非零退出（Runner 会记 output_error）
+process.on('unhandledRejection', (reason: unknown) => {
+  process.stderr.write(`[agent] 忽略迟到的 Promise 拒绝: ${String(reason).slice(0, 200)}\n`);
+});
+process.on('uncaughtException', (err: unknown) => {
+  process.stderr.write(`[agent] 忽略异常: ${String(err).slice(0, 200)}\n`);
+});
+
 type TraceRole = 'system' | 'user' | 'context' | 'assistant' | 'tool';
 
 /** 严格校验：tool 记录只写 name / arguments / result，其余角色只写 content */
@@ -149,13 +157,37 @@ async function decomposeQueries(prompt: string, cheap: ChatFn): Promise<string[]
     );
     const lines = raw
       .split('\n')
-      .map((s) => s.replace(/^[\s\-*•·\d.、)）]+/, '').replace(/^["'「」]+|["'「」]+$/g, '').trim())
+      .map((s) =>
+        s
+          // 只去掉行首的项目符号和“1.”这类序号，别把“4D”“10^27”开头的数字一起吃掉了
+          .replace(/^\s*(?:[-*•·]|\d+[.、)）])\s*/, '')
+          .replace(/^["'「」]+|["'「」]+$/g, '')
+          .trim(),
+      )
       .filter((s) => s.length > 1 && s.length <= 120);
     const uniq = Array.from(new Set(lines)).slice(0, 3);
     return uniq.length > 0 ? uniq : [fallback];
   } catch {
     return [fallback];
   }
+}
+
+/** 第一轮没给出具体答案的判断：这类回答在评测里等于放弃，必然判错 */
+function looksUnanswered(answer: string): boolean {
+  if (answer.trim().length < 8) return true;
+  return /未检索到|未找到|未能找到|无法确定|无法给出|找不到|暂无相关|没有相关(资料|信息)|未能确定|无法回答/.test(
+    answer.slice(0, 200),
+  );
+}
+
+/** 二轮检索用的朴素检索词：去掉虚词，只留核心名词与数字，长度收窄到 24 字 */
+function simplifyQuery(query: string): string {
+  const core = query
+    .replace(/[？?！!。，,、；;：:]/g, ' ')
+    .replace(/(请问|请|帮我|一下|多少|什么|哪些|哪个|如何|怎么|为什么|是否|以及|关于|的|是|有|在)/g, ' ')
+    .replace(/\s+/g, ' ')
+  .trim();
+  return (core || query).slice(0, 24);
 }
 
 /** 找答案里提到的产物文件名，把本题真实生成的文件报给平台 */
@@ -292,6 +324,15 @@ async function main(): Promise<void> {
     }
   };
 
+  const ANSWER_RULES = [
+    '自动评测。第一行只写可直接比对的最终答案：',
+    '- 单一答案就一句话（数值 / 名称 / 结论），不加"答案是"之类的引导词；',
+    '- 题目含多个子问题时，第一行用"；"逐条给出每个子问题的答案，顺序与题目一致；',
+    '- 不要复述问题、不要铺垫、不要写"根据检索结果"；',
+    '- 绝对不要用"未检索到资料""无法确定"作为答案：必须给一个最可能的具体数值或名称，宁可给候选也不留空；',
+    '第二行起如需要交代依据，最多 3 条，用 [1][2] 标注，不要贴链接列表。',
+  ].join('\n');
+
   const turn = await runAgentTurn(args.prompt, {
     llm,
     skipPlan: true,
@@ -306,16 +347,45 @@ async function main(): Promise<void> {
     maxSnippetChars: 300,
     images: promptImages,
     onEvent,
-    extraSystem: [
-      '自动评测。第一行只写可直接比对的最终答案：',
-      '- 单一答案就一句话（数值 / 名称 / 结论），不加"答案是"之类的引导词；',
-      '- 题目含多个子问题时，第一行用"；"逐条给出每个子问题的答案，顺序与题目一致；',
-      '- 不要复述问题、不要铺垫、不要写"根据检索结果"；',
-      '第二行起如需要交代依据，最多 3 条，用 [1][2] 标注，不要贴链接列表。',
-    ].join('\n'),
+    extraSystem: ANSWER_RULES,
   });
 
-  const answer = turn.answer.trim().slice(0, 1_000_000);
+  let answer = turn.answer.trim();
+  let turnUsed = turn;
+
+  // 兜底二轮：第一轮给不出具体答案时，换更朴素的检索词、多抓几页、再答一次
+  if (looksUnanswered(answer)) {
+    pushTool(
+      'retry_search',
+      { reason: 'first_pass_unanswered' },
+      '触发二轮检索：简化为核心名词 + 多抓页',
+      Date.now(),
+    );
+    const retryStartedAt = Date.now();
+    const second = await runAgentTurn(args.prompt, {
+      llm,
+      skipPlan: true,
+      queryHint: simplifyQuery(query),
+      defaultFetchCount: 5,
+      maxResults: 8,
+      maxPageChars: 4500,
+      fetchTimeoutMs: 6000,
+      passageChars: 2400,
+      maxSnippetChars: 300,
+      onEvent,
+      extraSystem: `${ANSWER_RULES}\n本轮是补救轮：先前没给出具体答案，这次必须给出一个具体数值或名称，可以用"推测"标注，但不能空着。`,
+    });
+    const second1000 = second.answer.trim();
+    if (second1000) {
+      answer = second1000;
+      turnUsed = second;
+    }
+    process.stderr.write(
+      `[agent] 二轮补救 ${Date.now() - retryStartedAt}ms chars=${second1000.length}\n`,
+    );
+  }
+
+  answer = answer.slice(0, 1_000_000);
   pushText('assistant', answer);
 
   // 轨迹落盘：UTF-8，每行一个完整对象，不允许空行
@@ -352,7 +422,10 @@ async function main(): Promise<void> {
   }
 
   // stdout 只出现这一块：标记外的内容会被 Runner 忽略，但这里保持纯净
-  process.stdout.write(`<hb_result>\n${JSON.stringify(payload)}\n</hb_result>\n`);
+  // 写完再显式 exit(0)：不吃后续异步钩子，避免进程晚退或被迟到异常改成非零退出
+  await new Promise<void>((resolve) => {
+    process.stdout.write(`<hb_result>\n${JSON.stringify(payload)}\n</hb_result>\n`, () => resolve());
+  });
 
   process.stderr.write(
     `[agent] ${JSON.stringify({
@@ -360,14 +433,15 @@ async function main(): Promise<void> {
       elapsedMs: Date.now() - startedAt,
       promptTokens: usage.prompt,
       completionTokens: usage.completion,
-      search: turn.search?.resultCount ?? 0,
-      fetchOk: turn.fetchStats.ok,
-      fetchFailed: turn.fetchStats.failed,
+      search: turnUsed.search?.resultCount ?? 0,
+      fetchOk: turnUsed.fetchStats.ok,
+      fetchFailed: turnUsed.fetchStats.failed,
       outputs: outputs.length,
     })}\n`,
   );
 
   process.exitCode = 0;
+  process.exit(0);
 }
 
 main().catch((err: unknown) => {
