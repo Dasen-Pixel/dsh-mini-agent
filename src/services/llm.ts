@@ -129,6 +129,30 @@ function candidateUrls(baseUrl: string): string[] {
   return Array.from(new Set(list));
 }
 
+/**
+ * Runner 不传 --model（模型由平台指定），从 /models 探测可用模型名。
+ * 探测失败时回落到配置里的默认名，保证不会因为探测失败整题失败。
+ */
+export async function resolveModel(baseUrl: string, apiKey: string): Promise<string> {
+  const base = trimBase(baseUrl);
+  const candidates = [`${base}/models`];
+  if (!/\/v\d+$/.test(base)) candidates.push(`${base}/v1/models`);
+
+  for (const url of candidates) {
+    try {
+      const res = await http.get<{ data?: Array<{ id?: string }> }>(url, {
+        headers: { Authorization: `Bearer ${apiKey}` },
+        timeout: 10_000,
+      });
+      const id = (res.data ?? []).map((m) => m.id).find((v): v is string => !!v);
+      if (id) return id;
+    } catch {
+      // 探测失败不是错误：继续试下一个候选地址
+    }
+  }
+  return config.bench.model;
+}
+
 function extractOpenAIText(res: OpenAIResponse): string {
   const content = res.choices?.[0]?.message?.content;
   if (typeof content === 'string') return content;

@@ -1,6 +1,25 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import dotenv from 'dotenv';
 
-dotenv.config();
+/**
+ * Runner 在每题的临时目录里启动 Agent，cwd 里没有 .env。
+ * 依次尝试：显式指定 → 当前目录 → 仓库根目录（src/config 与 dist/config 上两级都指向根）。
+ */
+const envCandidates = [
+  process.env.DSH_ENV_FILE,
+  path.resolve(process.cwd(), '.env'),
+  path.resolve(__dirname, '../../.env'),
+].filter((p): p is string => typeof p === 'string' && p !== '');
+
+const envFile = envCandidates.find((p) => {
+  try {
+    return fs.existsSync(p);
+  } catch {
+    return false;
+  }
+});
+if (envFile) dotenv.config({ path: envFile });
 
 /** 搜索后端名：deepseek = 官方 /v1/tools/search，agent2api = 自建网关的聚合搜索 */
 export type SearchBackend = 'deepseek' | 'agent2api';
