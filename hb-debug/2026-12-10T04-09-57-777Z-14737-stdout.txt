@@ -1,0 +1,3 @@
+<hb_result>
+{"answer":"10^27 对应 ronna，符号 R；10^-30 对应 quecto，符号 q [1][2]\n\n依据：CGPM 第27届大会决议3扩展SI词头范围，ronna(10^27, R)、ronto(10^-27, r)、quetta(10^30, Q)、quecto(10^-30, q) [1][2]。","outputs":[],"trace":"/root/.harness-bench/runner/tmp/attempt-4270579118/work/agent-trace.jsonl"}
+</hb_result>

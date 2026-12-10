@@ -221,6 +221,16 @@ function collectOutputs(dir: string, startedAt: number, traceFile: string, answe
 
 async function main(): Promise<void> {
   const startedAt = Date.now();
+
+  // stdout 洁净护栏：除了最后那一块 <hb_result>，任何来源（依赖库、console.log 等）
+  // 写 stdout 的内容一律转投 stderr，避免块外混日志被判 output_error
+  const realStdoutWrite = process.stdout.write.bind(process.stdout);
+  let emittingPayload = false;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  (process.stdout as any).write = (chunk: any, enc?: any, cb?: any) => {
+    if (emittingPayload) return (realStdoutWrite as any)(chunk, enc, cb);
+    return (process.stderr.write as any)(chunk, enc, cb);
+  };
   const args = parseArgs(readArgvFromFile() ?? process.argv.slice(2));
 
   // 凭据一旦登记，后续所有日志与输出都会被替换成 ***
@@ -334,7 +344,11 @@ async function main(): Promise<void> {
     '第二行起如需要交代依据，最多 3 条，用 [1][2] 标注，不要贴链接列表。',
   ].join('\n');
 
-  const turn = await runAgentTurn(args.prompt, {
+  let answer = '';
+  let turnUsed: Awaited<ReturnType<typeof runAgentTurn>> | null = null;
+  // 整段作答失败也要照常交出协议信封：agent_failed 等于这题直接作废，给个兜底答案至少还有机会
+  try {
+    const turn = await runAgentTurn(args.prompt, {
     llm,
     skipPlan: true,
     queryHint: query,
@@ -351,8 +365,8 @@ async function main(): Promise<void> {
     extraSystem: ANSWER_RULES,
   });
 
-  let answer = turn.answer.trim();
-  let turnUsed = turn;
+    answer = turn.answer.trim();
+    turnUsed = turn;
 
   // 兜底二轮：第一轮给不出具体答案时，换更朴素的检索词、多抓几页、再答一次
   if (looksUnanswered(answer)) {
@@ -385,6 +399,11 @@ async function main(): Promise<void> {
       `[agent] 二轮补救 ${Date.now() - retryStartedAt}ms chars=${second1000.length}\n`,
     );
   }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    process.stderr.write(`[agent] 作答失败，走兜底: ${redact(message).slice(0, 200)}\n`);
+  }
+  if (!answer.trim()) answer = '未能确定';
 
   answer = answer.slice(0, 1_000_000);
   pushText('assistant', answer);
@@ -425,6 +444,7 @@ async function main(): Promise<void> {
   // stdout 只出现这一块：标记外的内容会被 Runner 忽略，但这里保持纯净
   // 写完再显式 exit(0)：不吃后续异步钩子，避免进程晚退或被迟到异常改成非零退出
   await new Promise<void>((resolve) => {
+    emittingPayload = true;
     process.stdout.write(`<hb_result>\n${JSON.stringify(payload)}\n</hb_result>\n`, () => resolve());
   });
 
@@ -434,9 +454,9 @@ async function main(): Promise<void> {
       elapsedMs: Date.now() - startedAt,
       promptTokens: usage.prompt,
       completionTokens: usage.completion,
-      search: turnUsed.search?.resultCount ?? 0,
-      fetchOk: turnUsed.fetchStats.ok,
-      fetchFailed: turnUsed.fetchStats.failed,
+      search: turnUsed?.search?.resultCount ?? 0,
+      fetchOk: turnUsed?.fetchStats.ok ?? 0,
+      fetchFailed: turnUsed?.fetchStats.failed ?? 0,
       outputs: outputs.length,
     })}\n`,
   );

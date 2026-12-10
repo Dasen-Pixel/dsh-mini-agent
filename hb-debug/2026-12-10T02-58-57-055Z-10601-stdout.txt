@@ -1,0 +1,3 @@
+<hb_result>
+{"answer":"20,396 个问题","outputs":[],"trace":"/root/.harness-bench/runner/tmp/attempt-2714932340/work/agent-trace.jsonl"}
+</hb_result>
