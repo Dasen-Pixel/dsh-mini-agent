@@ -11,6 +11,27 @@ import {
 import { fetchPageWithCookie } from './fetcher';
 import { compressPages, dedupeResults, type PassageSource } from './context';
 
+/** 一次最多用几个改写后的查询召回（再往上 token 涨、收益递减） */
+const MAX_QUERIES_PER_TURN = 3;
+/** 合并后在目标条数之外多留几个候选，供抓取挑更权威的页面 */
+const CANDIDATE_SLACK = 3;
+
+/** 判重用：去掉锚点与跟踪参数，只比较主体路径 */
+function normalizeUrl(url: string): string {
+  try {
+    const u = new URL(url);
+    u.hash = '';
+    for (const k of [...u.searchParams.keys()]) {
+      if (/^(utm_|spm|from|share|ref|referer|source)/i.test(k)) u.searchParams.delete(k);
+    }
+    const host = u.host.replace(/^www\./i, '').toLowerCase();
+    const query = u.searchParams.toString();
+    return host + u.pathname.replace(/\/+$/, '') + (query ? '?' + query : '');
+  } catch {
+    return url;
+  }
+}
+
 /**
  * 复刻 dsh 的作答规则。
  * 提示词本身也计入输入 token，所以只保留真正影响输出格式的约束。
@@ -224,6 +245,11 @@ export interface RunAgentOptions {
   skipPlan?: boolean;
   /** 跳过规划时使用的搜索词 */
   queryHint?: string;
+  /**
+   * 多查询改写：一次给 2～3 个互补的检索词，分别召回后按 rerank 合并且不重复。
+   * 多跳题靠这一层把子问题各自召回；单查询时等价于原来的 queryHint。
+   */
+  queryList?: string[];
   /** 跳过规划时的抓取条数（默认 2） */
   defaultFetchCount?: number;
   /** 搜索结果条数 */
@@ -286,17 +312,42 @@ export async function runAgentTurn(
   let results: SearchResult[] = [];
 
   if (plan.needSearch) {
-    emit({ type: 'search:start', query: plan.query });
+    const queries = (options.queryList ?? [])
+      .map((q) => q.trim())
+      .filter((q) => q.length > 0)
+      .slice(0, MAX_QUERIES_PER_TURN);
+    const querySet = queries.length > 0 ? queries : [plan.query];
+    emit({ type: 'search:start', query: querySet.join(' | ') });
     const startedAt = Date.now();
 
-    // 多后端并行召回 + 判重 + RRF 融合：命中率靠多路，token 靠合并后封顶
-    const fused = await searchAcross(plan.query, maxResults, question);
-    const rawCount = fused.rawCount;
+    // 多查询 × 多后端并行召回：命中率靠组合，token 靠合并后封顶
+    const runs = await Promise.all(
+      querySet.map((q) => searchAcross(q, maxResults, question).catch(() => null)),
+    );
+
+    let rawCount = 0;
+    const providerSet = new Set<string>();
+    const merged = new Map<string, SearchResult>();
+    for (const run of runs) {
+      if (!run) continue;
+      rawCount += run.rawCount;
+      run.providers.forEach((p) => providerSet.add(p));
+      for (const item of run.results) {
+        const key = normalizeUrl(item.url);
+        const prev = merged.get(key);
+        if (!prev || (item.rerank_score ?? 0) > (prev.rerank_score ?? 0)) merged.set(key, item);
+      }
+    }
+
+    // 合并且按 rerank 分排序，留出比目标条数更多的候选供抓取挑选
+    const candidates = [...merged.values()]
+      .sort((a, b) => (b.rerank_score ?? 0) - (a.rerank_score ?? 0))
+      .slice(0, maxResults + CANDIDATE_SLACK);
     // 再按标题做一次近似去重，转载稿只留一条
-    results = dedupeResults(fused.results);
+    results = dedupeResults(candidates);
     search = {
-      query: plan.query,
-      provider: fused.providers.join('+') || 'none',
+      query: querySet.join(' | '),
+      provider: [...providerSet].join('+') || 'none',
       resultCount: results.length,
       rawCount,
       durationMs: Date.now() - startedAt,

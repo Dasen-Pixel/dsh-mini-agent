@@ -125,6 +125,39 @@ function buildQuery(prompt: string): string {
   return query || prompt.slice(0, 80);
 }
 
+/**
+ * 多查询改写：让模型把题目拆成 2～3 个互补的检索词。
+ * 多跳题（先找 A 再查 A 的 B）靠这一步把子问题分开召回；失败就退回单查询，不影响出题。
+ */
+async function decomposeQueries(prompt: string, cheap: ChatFn): Promise<string[]> {
+  const fallback = buildQuery(prompt);
+  try {
+    const raw = await cheap(
+      [
+        {
+          role: 'user',
+          content: [
+            '把下面的检索题拆成 2～3 个互不相同的网页搜索查询。',
+            '要求：一行一个，不要编号和解释；保留专有名词、年份、数字等关键限定；第一行尽量贴近原问题。',
+            '',
+            '题目：',
+            prompt.slice(0, 600),
+          ].join('\n'),
+        },
+      ],
+      '你是检索查询改写器，只输出查询本身。',
+    );
+    const lines = raw
+      .split('\n')
+      .map((s) => s.replace(/^[\s\-*•·\d.、)）]+/, '').replace(/^["'「」]+|["'「」]+$/g, '').trim())
+      .filter((s) => s.length > 1 && s.length <= 120);
+    const uniq = Array.from(new Set(lines)).slice(0, 3);
+    return uniq.length > 0 ? uniq : [fallback];
+  } catch {
+    return [fallback];
+  }
+}
+
 /** 找答案里提到的产物文件名，把本题真实生成的文件报给平台 */
 function collectOutputs(dir: string, startedAt: number, traceFile: string, answer: string) {
   const out: Array<{ path: string; content: string }> = [];
@@ -214,6 +247,28 @@ async function main(): Promise<void> {
       },
     });
 
+  // 查询改写：一次便宜的小调用，把题目拆成 2～3 路检索词（失败自动退回单查询）
+  const cheapChat: ChatFn = (messages, system) =>
+    chatOpenAI(messages, system, {
+      baseUrl: args.baseUrl,
+      apiKey: args.key,
+      model,
+      maxTokens: 200,
+      timeoutMs: 20_000,
+      onUsage: (u) => {
+        usage.prompt += u.prompt;
+        usage.completion += u.completion;
+      },
+    });
+  const rewriteStartedAt = Date.now();
+  const queries = await decomposeQueries(args.prompt, cheapChat);
+  pushTool(
+    'rewrite_queries',
+    { query: queries.join(' | '), count: queries.length },
+    `queries=${queries.length} ms=${Date.now() - rewriteStartedAt}`,
+    Date.now(),
+  );
+
   // 检索动作如实写进轨迹：评测会同时校验答案准确性与轨迹合规性
   const onEvent = (event: AgentEvent): void => {
     if (event.type === 'search:done') {
@@ -241,17 +296,23 @@ async function main(): Promise<void> {
     llm,
     skipPlan: true,
     queryHint: query,
-    defaultFetchCount: 3,
-    maxResults: 5,
+    queryList: queries,
+    defaultFetchCount: 4,
+    maxResults: 6,
     maxPageChars: 4000,
     fetchTimeoutMs: 6000,
     needImages: needsImages(args.prompt),
-    passageChars: 1600,
+    passageChars: 2000,
     maxSnippetChars: 300,
     images: promptImages,
     onEvent,
-    extraSystem:
-      '自动评测：第一行只写可直接比对的最终答案，不要解释、不要复述问题；依据最多 2 条。',
+    extraSystem: [
+      '自动评测。第一行只写可直接比对的最终答案：',
+      '- 单一答案就一句话（数值 / 名称 / 结论），不加"答案是"之类的引导词；',
+      '- 题目含多个子问题时，第一行用"；"逐条给出每个子问题的答案，顺序与题目一致；',
+      '- 不要复述问题、不要铺垫、不要写"根据检索结果"；',
+      '第二行起如需要交代依据，最多 3 条，用 [1][2] 标注，不要贴链接列表。',
+    ].join('\n'),
   });
 
   const answer = turn.answer.trim().slice(0, 1_000_000);
@@ -271,6 +332,24 @@ async function main(): Promise<void> {
     outputs,
     trace: path.resolve(traceFile),
   };
+
+  // 排障用：设置 DSH_DEBUG_DIR 后，每题的提交 JSON 与轨迹都另存一份持久副本
+  const debugDir = process.env.DSH_DEBUG_DIR;
+  if (debugDir) {
+    try {
+      fs.mkdirSync(debugDir, { recursive: true });
+      const tag = `${new Date().toISOString().replace(/[:.]/g, '-')}-${process.pid}`;
+      fs.writeFileSync(path.join(debugDir, `${tag}-result.json`), JSON.stringify(payload, null, 2), 'utf8');
+      fs.copyFileSync(traceFile, path.join(debugDir, `${tag}-trace.jsonl`));
+      fs.writeFileSync(
+        path.join(debugDir, `${tag}-stdout.txt`),
+        `<hb_result>\n${JSON.stringify(payload)}\n</hb_result>\n`,
+        'utf8',
+      );
+    } catch (err) {
+      process.stderr.write(`[agent] 调试副本写入失败: ${redact(String(err))}\n`);
+    }
+  }
 
   // stdout 只出现这一块：标记外的内容会被 Runner 忽略，但这里保持纯净
   process.stdout.write(`<hb_result>\n${JSON.stringify(payload)}\n</hb_result>\n`);
