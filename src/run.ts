@@ -243,6 +243,40 @@ function assessAnswer(answer: string): { score: number; reasons: string[] } {
   return { score: Math.max(0, score), reasons };
 }
 
+/** 从题目里抓"截止到某日"这类时间边界 */
+function cutoffDate(prompt: string): number | null {
+  const m =
+    /(?:截止|截至|到)\s*(\d{4})\s*[年\-/.]\s*(\d{1,2})\s*[月\-/.]\s*(\d{1,2})/.exec(prompt) ??
+    /(\d{4})\s*[年\-/.]\s*(\d{1,2})\s*月?\s*(?:(\d{1,2})\s*日?)?\s*(?:为止|以前|之前)/.exec(prompt);
+  if (!m) return null;
+  const [, y, mo, d] = m;
+  const t = Date.parse(`${y}-${String(mo).padStart(2, '0')}-${String(d ?? 1).padStart(2, '0')}`);
+  return Number.isNaN(t) ? null : t;
+}
+
+/** 答案里出现的最晚日期（用于判断资料是否覆盖题目截止日） */
+function latestDateIn(text: string): number | null {
+  const dates: number[] = [];
+  for (const m of text.matchAll(/(\d{4})\s*[年\-/.]\s*(\d{1,2})\s*[月\-/.]\s*(\d{1,2})?/g)) {
+    const [, y, mo, d] = m;
+    const t = Date.parse(`${y}-${String(mo).padStart(2, '0')}-${String(d ?? 1).padStart(2, '0')}`);
+    if (!Number.isNaN(t)) dates.push(t);
+  }
+  return dates.length > 0 ? Math.max(...dates) : null;
+}
+
+/**
+ * 资料新鲜度检查（通用）：题目给了截止日期，而答案依据的资料明显早于该日期，
+ * 说明缺最近一段时间的增量 —— 这类答案即使读起来很肯定也要再查。
+ */
+function looksStale(prompt: string, answer: string): boolean {
+  const cut = cutoffDate(prompt);
+  if (!cut) return false;
+  const latest = latestDateIn(answer);
+  if (!latest) return false;
+  return cut - latest > 7 * 24 * 3600 * 1000;
+}
+
 /** 第二轮之后补一个"缺口导向"的检索词：按原题与现有结论再想一个直接检索入口 */
 async function nextHopQuery(prompt: string, currentAnswer: string, cheap: ChatFn): Promise<string> {
   try {
@@ -507,6 +541,11 @@ async function main(): Promise<void> {
   // 每轮换更直接的检索词、多抓几页；只在新结论更可靠时才替换，避免把好答案改坏。
   let round = 1;
   let assessment = assessAnswer(answer);
+  // 资料时间早于题目截止日 → 硬性判为不可靠：这类答案读着再肯定也缺最近增量
+  if (looksStale(args.prompt, answer)) {
+    assessment.score = Math.min(assessment.score, 1);
+    assessment.reasons.push('资料日期早于题目截止日');
+  }
   while (assessment.score <= 1 && Date.now() < deadline && round < 3) {
     round += 1;
     const hop = round === 2 ? simplifyQuery(query) : await nextHopQuery(args.prompt, answer, cheapChat);
@@ -532,6 +571,11 @@ async function main(): Promise<void> {
     });
     const candidate = second.answer.trim();
     const candScore = assessAnswer(candidate);
+    // 新答案如果引用的资料还是那一份旧数据，说明这轮没带来增量，不加分
+    if (candidate && looksStale(args.prompt, candidate)) {
+      candScore.score = Math.min(candScore.score, 1);
+      candScore.reasons.push('资料日期早于题目截止日');
+    }
     process.stderr.write(
       `[agent] 第${round}轮 ${Date.now() - retryStartedAt}ms chars=${candidate.length} score=${candScore.score} ${candScore.reasons.join('+')}\n`,
     );

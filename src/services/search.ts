@@ -218,6 +218,54 @@ function urlKey(url: string): string {
 /** 倒数排名融合的平滑常数，取检索领域常用的 60 */
 const RRF_K = 60;
 
+/** 权威来源域名（官方机构、百科、标准组织），命中则加权 */
+const AUTHORITY_PATTERNS: RegExp[] = [
+  /(^|\.)gov(\.|$)/i,
+  /(^|\.)edu(\.|$)/i,
+  /(^|\.)edu\.cn$/i,
+  /(^|\.)gov\.cn$/i,
+  /(^|\.)org$/i,
+  /(^|\.)wikipedia\.org$/i,
+  /(^|\.)bipm\.org$/i,
+  /(^|\.)unesco\.org$/i,
+  /(^|\.)who\.int$/i,
+  /(^|\.)iso\.org$/i,
+  /(^|\.)ietf\.org$/i,
+  /(^|\.)rfc-editor\.org$/i,
+  /baike\.baidu\.com/i,
+  /zhihu\.com$/i,
+  /(^|\.)hkexnews\.hk$/i,
+  /(^|\.)sec\.gov$/i,
+];
+
+/** 内容农场 / 聚合站：信息常为二手转载，降权 */
+const LOW_QUALITY_PATTERNS: RegExp[] = [
+  /(^|\.)sohu\.com$/i,
+  /(^|\.)163\.com$/i,
+  /(^|\.)qq\.com$/i,
+  /(^|\.)toutiao\.com$/i,
+  /(^|\.)baijiahao\.baidu\.com$/i,
+  /(^|\.)zhuanlan\.zhihu\.com$/i,
+  /(^|\.)csdn\.net$/i,
+  /(^|\.)jianshu\.com$/i,
+];
+
+/**
+ * 来源权重（通用规则，不看题目内容）：
+ * 官方/百科/标准组织 ×1.25，内容农场 ×0.75，其余 1。
+ */
+function sourceWeight(url: string): number {
+  let host = '';
+  try {
+    host = new URL(url).hostname.toLowerCase();
+  } catch {
+    return 1;
+  }
+  if (AUTHORITY_PATTERNS.some((re) => re.test(host))) return 1.25;
+  if (LOW_QUALITY_PATTERNS.some((re) => re.test(host))) return 0.75;
+  return 1;
+}
+
 type BackendRun = { name: string; list: SearchResult[] };
 
 async function runBackend(
@@ -309,7 +357,9 @@ export async function searchAcross(
   }
 
   const results = [...merged.values()]
-    .sort((a, b) => b.score - a.score)
+    // 来源可信度作为通用加权：官方/权威域名同分时优先，自媒体与聚合站降权。
+    // 这是纯域名规则，和具体题目无关。
+    .sort((a, b) => b.score * sourceWeight(b.item.url) - a.score * sourceWeight(a.item.url))
     .slice(0, count)
     .map(({ item, score }) => ({ ...item, rerank_score: Number(score.toFixed(4)) }));
 
