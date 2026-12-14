@@ -430,15 +430,18 @@ async function main(): Promise<void> {
     result: string,
     endTime: number,
   ): void => {
+    // 平台校验 time <= end_time：调用方给的结束时间可能略早于此刻，
+    // 这里统一取两者的大小关系，保证顺序永远合法（相等也允许）。
+    const now = Date.now();
     records.push({
       seq: next(),
       turn: 1,
-      time: Date.now(),
+      time: Math.min(endTime, now),
       role: 'tool',
       name,
       arguments: toolArgs,
       result: redact(result),
-      end_time: endTime,
+      end_time: Math.max(endTime, now),
     });
   };
 

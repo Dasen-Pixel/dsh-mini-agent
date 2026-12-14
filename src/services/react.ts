@@ -13,7 +13,7 @@ import { firecrawlScrape } from './firecrawl';
  */
 
 /** 单题最多几步工具往返，防止模型反复搜把限时吃光 */
-const MAX_STEPS = 5;
+const MAX_STEPS = 4;
 
 /** 工具定义：只给检索类工具，不提供 bash / 文件读写（避免被随机题目诱导操作本机文件） */
 const TOOLS: ToolDef[] = [
