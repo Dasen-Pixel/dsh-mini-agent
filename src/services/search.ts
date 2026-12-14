@@ -296,8 +296,8 @@ export async function searchAcross(
   count: number,
   question = query,
 ): Promise<FusedSearch> {
-  // Firecrawl 只用于抓取（登录墙 / 反爬兜底），不参与搜索排序
-  const backends = config.search.backends.filter((b) => b !== 'firecrawl');
+  // Firecrawl 是否参与检索由 SEARCH_BACKENDS 决定；它同时也是登录墙/反爬页的抓取兜底
+  const backends = config.search.backends;
   const runs: BackendRun[] = [];
   const errors: string[] = [];
 

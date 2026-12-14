@@ -57,8 +57,8 @@ const MAX_CALLS_PER_PROCESS = 1;
 let usedCalls = 0;
 /** 一旦撞到 429（额度墙），本题直接放弃 Firecrawl，不再浪费等待时间 */
 let disabled = false;
-/** 抓页兜底每题最多 1 次（额度按次计，且失败会吃题目限时） */
-const MAX_SCRAPES_PER_PROCESS = 1;
+/** 抓页兜底每题最多 3 次：付费 key 下允许多个反爬页面各试一次，避免首个失败链接耗尽额度 */
+const MAX_SCRAPES_PER_PROCESS = 3;
 let scrapesUsed = 0;
 
 export function firecrawlEnabled(): boolean {
