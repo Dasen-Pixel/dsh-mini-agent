@@ -15,6 +15,7 @@ import path from 'node:path';
 import { config } from './config';
 import { runAgentTurn, type AgentEvent } from './services/agent';
 import { chatOpenAI, resolveModel, type ChatFn } from './services/llm';
+import { runReAct } from './services/react';
 import { redact, registerSecret, sanitizeUrl } from './utils';
 import { installProxyFromEnv } from './utils/proxy';
 
@@ -528,46 +529,109 @@ async function main(): Promise<void> {
     '第二行起如需要交代依据，最多 3 条，用 [1][2] 标注，不要贴链接列表。',
   ].join('\n');
 
+  // 工具调用范式：模型必须自己发起 web_search / web_fetch，平台才能还原工具轨迹
+  const BASE_SYSTEM = [
+    '你是联网检索型问答 Agent，可用工具：web_search（联网搜索）、web_fetch（抓取网页正文）。',
+    '工作方式：先判断是否需要外部事实 → 调用 web_search 检索 → 摘要不足就 web_fetch 抓原文核对 → 再给结论。',
+    '一次搜索不够就换关键词、换角度多轮检索，不要凭记忆编造时效性数据。',
+    '同一事实多个来源冲突时，采信最权威且最新的一条（官方/百科/公告/年报优先）。',
+    '禁止访问本机、内网或非 http(s) 地址；不要试图读写本地文件。',
+  ].join('\n');
+
   let answer = '';
   let turnUsed: Awaited<ReturnType<typeof runAgentTurn>> | null = null;
-  // 整段作答失败也要照常交出协议信封：agent_failed 等于这题直接作废，给个兜底答案至少还有机会
+  let reactStats: Awaited<ReturnType<typeof runReAct>> | null = null;
+
+  // 平台每题限时：预检 60s、正式题 180s。按最严格的预检卡预算，
+  // 工具往返再多也要在 55s 内收尾，宁少搜一轮也不能超时归零。
+  const budgetMs = Number(process.env.DSH_BUDGET_MS || 55_000);
+  const deadline = startedAt + Math.max(budgetMs - 13_000, 20_000);
+
+  const endpoint = {
+    baseUrl: args.baseUrl,
+    apiKey: args.key,
+    model,
+    maxTokens: 1200,
+    timeoutMs: 45_000,
+    onUsage: (u: { prompt: number; completion: number }) => {
+      usage.prompt += u.prompt;
+      usage.completion += u.completion;
+    },
+  };
+
+  const systemPrompt = `${BASE_SYSTEM}\n\n${ANSWER_RULES}`;
+
+  // 主路径：标准 ReAct —— 模型自己在对话里输出 web_search / web_fetch 调用，
+  // 我们执行后把结果作为 tool 消息回填。平台的轨迹是从请求还原的，
+  // 只有这样 Trace 里才会出现「工具 web_search(...)」。
   try {
-    const turn = await runAgentTurn(args.prompt, {
-    llm,
-    skipPlan: true,
-    queryHint: query,
-    queryList: queries,
-    defaultFetchCount: 4,
-    maxResults: 6,
-    maxPageChars: 4000,
-    fetchTimeoutMs: 6000,
-    needImages: needsImages(args.prompt),
-    passageChars: 2000,
-    maxSnippetChars: 300,
-    images: promptImages,
-    onEvent,
-    extraSystem: ANSWER_RULES,
-  });
+    reactStats = await runReAct(
+      {
+        question: args.prompt,
+        endpoint,
+        system: systemPrompt,
+        deadline,
+        fetchTimeoutMs: 8000,
+        toolResultChars: 4000,
+        onTool: (e) => pushTool(e.name, e.args, e.result, Date.now()),
+      },
+      cheapChat,
+    );
+    answer = reactStats.answer.trim();
+    process.stderr.write(
+      `[agent] react steps=${reactStats.steps} tools=${reactStats.toolCalls} hits=${reactStats.searchHits}\n`,
+    );
+  } catch (err) {
+    process.stderr.write(
+      `[agent] ReAct 失败，回落流水线: ${redact(err instanceof Error ? err.message : String(err)).slice(0, 160)}\n`,
+    );
+  }
 
-    answer = turn.answer.trim();
-    turnUsed = turn;
+  // 回落路径：模型不支持工具调用、或全程没发起任何工具时，仍用原有检索流水线交答案。
+  // 后者很关键——如果平台模型忽略 tools 直接凭记忆作答，就完全没有检索依据，
+  // 必须强制走一遍真实检索，不能让“没搜就答”的结论上桌。
+  const noToolUse = !reactStats || reactStats.toolCalls === 0;
+  if (!answer || noToolUse) {
+    if (noToolUse && answer) {
+      process.stderr.write('[agent] ReAct 未发起任何工具调用，改用检索流水线兜底\n');
+    }
+    try {
+      const turn = await runAgentTurn(args.prompt, {
+        llm,
+        skipPlan: true,
+        queryHint: query,
+        queryList: queries,
+        defaultFetchCount: 4,
+        maxResults: 6,
+        maxPageChars: 4000,
+        fetchTimeoutMs: 6000,
+        needImages: needsImages(args.prompt),
+        passageChars: 2000,
+        maxSnippetChars: 300,
+        images: promptImages,
+        onEvent,
+        extraSystem: ANSWER_RULES,
+      });
+      answer = turn.answer.trim();
+      turnUsed = turn;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      process.stderr.write(`[agent] 作答失败，走兜底: ${redact(message).slice(0, 200)}\n`);
+    }
+  }
 
-  // 软预算：平台每题限时（预检 60s / 正式题 180s），这里留出安全边界，
-  // 超时就直接交当前答案，避免整题被判超时归零
-  const budgetMs = Number(process.env.DSH_BUDGET_MS || 48_000);
-  const deadline = startedAt + budgetMs;
-
-  // 多轮检索：第一轮答案不可靠（放弃、草稿、数值没收敛）时，按缺口再补 1～2 轮，
-  // 每轮换更直接的检索词、多抓几页；只在新结论更可靠时才替换，避免把好答案改坏。
+  // 多轮补查：首轮结论不可靠（放弃、草稿、数值没收敛、资料过期）时，
+  // 再跑一轮 ReAct，换更直接的检索词；只在新结论更可靠时才替换。
+  // ReAct 自身已经会多轮检索，所以补查只给一次，且必须在时间还很宽裕时才做。
   let round = 1;
   const initialContext = collectContextText(turnUsed);
   let assessment = assessAnswer(answer);
-  // 资料时间早于题目截止日 → 硬性判为不可靠：这类答案读着再肯定也缺最近增量
   if (looksStale(args.prompt, answer, initialContext)) {
     assessment.score = Math.min(assessment.score, 1);
     assessment.reasons.push('资料日期早于题目截止日');
   }
-  while (assessment.score <= 1 && Date.now() < deadline && round < 3) {
+  const canRetry = Date.now() - startedAt < 22_000;
+  while (canRetry && assessment.score <= 1 && Date.now() < deadline && round < 3) {
     round += 1;
     const hop = round === 2 ? simplifyQuery(query) : await nextHopQuery(args.prompt, answer, cheapChat);
     pushTool(
@@ -577,23 +641,32 @@ async function main(): Promise<void> {
       Date.now(),
     );
     const retryStartedAt = Date.now();
-    const second = await runAgentTurn(args.prompt, {
-      llm,
-      skipPlan: true,
-      queryHint: hop,
-      defaultFetchCount: 5,
-      maxResults: 8,
-      maxPageChars: 4500,
-      fetchTimeoutMs: 6000,
-      passageChars: 2400,
-      maxSnippetChars: 300,
-      onEvent,
-      extraSystem: `${ANSWER_RULES}\n本轮是补充核实轮：优先找官方/一手资料确认数值或事实；给出一个明确结论，不要把推理过程写进答案。`,
-    });
-    const candidate = second.answer.trim();
+    let candidate = '';
+    try {
+      const again = await runReAct(
+        {
+          question: [
+            args.prompt,
+            '',
+            `上一轮结论：${answer.slice(0, 300)}`,
+            `本轮要求：围绕该结论补充核实，优先找官方/一手资料；检索方向参考「${hop}」。`,
+            '确认无误就给同一结论；发现更权威的数据就替换并说明出处。',
+          ].join('\n'),
+          endpoint,
+          system: systemPrompt,
+          deadline,
+          fetchTimeoutMs: 8000,
+          toolResultChars: 4000,
+          onTool: (e) => pushTool(e.name, e.args, e.result, Date.now()),
+        },
+        cheapChat,
+      );
+      candidate = again.answer.trim();
+    } catch {
+      /* 补查失败保留原答案 */
+    }
     const candScore = assessAnswer(candidate);
-    // 新答案如果引用的资料还是那一份旧数据，说明这轮没带来增量，不加分
-    if (candidate && looksStale(args.prompt, candidate, collectContextText(second))) {
+    if (candidate && looksStale(args.prompt, candidate, '')) {
       candScore.score = Math.min(candScore.score, 1);
       candScore.reasons.push('资料日期早于题目截止日');
     }
@@ -602,13 +675,12 @@ async function main(): Promise<void> {
     );
     if (candidate && candScore.score > assessment.score) {
       answer = candidate;
-      turnUsed = second;
       assessment = candScore;
     }
   }
 
   // 收尾净化：仍带草稿/犹豫痕迹时，让模型把结论压成评测可直接比对的一句话
-  if (assessment.score <= 1 && answer.trim()) {
+  if (assessment.score <= 1 && answer.trim() && Date.now() - startedAt < 45_000) {
     try {
       const polished = await llm(
         [
@@ -628,10 +700,6 @@ async function main(): Promise<void> {
     } catch {
       /* 净化失败保留原答案 */
     }
-  }
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    process.stderr.write(`[agent] 作答失败，走兜底: ${redact(message).slice(0, 200)}\n`);
   }
   if (!answer.trim()) answer = '未能确定';
 

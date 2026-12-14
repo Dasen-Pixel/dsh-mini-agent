@@ -157,6 +157,140 @@ export async function resolveModel(baseUrl: string, apiKey: string): Promise<str
   return config.bench.model;
 }
 
+/* ------------------------- 标准 tool-call（function calling） ------------------------- */
+
+/** 模型可调用的工具声明，字段与 OpenAI tools 规范一致 */
+export interface ToolDef {
+  type: 'function';
+  function: {
+    name: string;
+    description: string;
+    parameters: Record<string, unknown>;
+  };
+}
+
+/** 模型返回的一次工具调用 */
+export interface ToolCall {
+  id: string;
+  type: 'function';
+  function: { name: string; arguments: string };
+}
+
+/** 带工具语义的对话消息（assistant 带 tool_calls，tool 带 tool_call_id） */
+export interface ToolMessage {
+  role: 'system' | 'user' | 'assistant' | 'tool';
+  content?: string | ContentPart[] | null;
+  tool_calls?: ToolCall[];
+  tool_call_id?: string;
+  name?: string;
+}
+
+export interface ToolChatResult {
+  content: string;
+  toolCalls: ToolCall[];
+  /** 推理型模型的过程文本，仅供排障，不进入答案 */
+  reasoning: string;
+}
+
+interface OpenAIToolResponse extends OpenAIResponse {
+  choices?: Array<{
+    message?: {
+      content?: string | Array<{ type?: string; text?: string }>;
+      tool_calls?: ToolCall[];
+      reasoning_content?: string;
+    };
+    finish_reason?: string;
+  }>;
+}
+
+function extractToolCalls(res: OpenAIToolResponse): ToolCall[] {
+  const raw = res.choices?.[0]?.message?.tool_calls;
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((c): c is ToolCall => !!c && typeof c.function?.name === 'string')
+    .map((c, i) => ({
+      id: c.id || `call_${i}`,
+      type: 'function' as const,
+      function: {
+        name: c.function.name,
+        arguments:
+          typeof c.function.arguments === 'string'
+            ? c.function.arguments
+            : JSON.stringify(c.function.arguments ?? {}),
+      },
+    }));
+}
+
+/**
+ * 带 tools 的对话调用：模型自己决定调不调 web_search / web_fetch。
+ * 这是 Harness Bench 认可的标准形态 —— 工具调用必须由模型在对话里发起，
+ * 平台才能从请求里还原出「工具 web_search(...)」这种轨迹事件。
+ */
+export async function chatWithTools(
+  messages: ToolMessage[],
+  tools: ToolDef[],
+  endpoint: OpenAIEndpoint,
+  system?: string,
+): Promise<ToolChatResult> {
+  const { baseUrl, apiKey, model } = endpoint;
+  if (!baseUrl) throw new Error('缺少 --baseurl 参数');
+  if (!apiKey) throw new Error('缺少 --key 参数');
+  if (!model) throw new Error('缺少模型名（--model 或 BENCH_MODEL）');
+
+  const headers = { Authorization: `Bearer ${apiKey}` };
+  const timeout = endpoint.timeoutMs ?? LLM_TIMEOUT;
+  const urls = candidateUrls(baseUrl);
+  const baseTokens = endpoint.maxTokens ?? 1200;
+  const budgets = [baseTokens, Math.max(baseTokens * 3, 3200)];
+
+  const body = {
+    model,
+    temperature: 0.2,
+    stream: false,
+    tool_choice: 'auto' as const,
+    tools,
+    messages: [
+      ...(system ? [{ role: 'system' as const, content: system }] : []),
+      ...messages,
+    ],
+  };
+
+  let lastError: unknown;
+  let reasoningTail = '';
+  for (const budget of budgets) {
+    for (const url of urls) {
+      try {
+        diagNote(`POST ${url} tool-chat model=${model} max_tokens=${budget}`);
+        const res = await http.post<OpenAIToolResponse>(url, { ...body, max_tokens: budget }, {
+          headers,
+          timeout,
+        });
+        if (res.usage) {
+          endpoint.onUsage?.({
+            prompt: res.usage.prompt_tokens ?? 0,
+            completion: res.usage.completion_tokens ?? 0,
+          });
+        }
+        const toolCalls = extractToolCalls(res);
+        const content = extractOpenAIText(res).trim();
+        const reasoning = (res.choices?.[0]?.message?.reasoning_content ?? '').trim();
+        if (reasoning) reasoningTail = reasoning;
+        diagNote(`tool-chat ok tools=${toolCalls.length} chars=${content.length}`);
+        // 有工具调用就立刻返回；文本空且没工具，才换更大预算重试
+        if (toolCalls.length > 0 || content) return { content, toolCalls, reasoning };
+      } catch (err) {
+        lastError = err;
+        diagNote(`tool-chat fail: ${describeError(err)}`);
+        if (err instanceof HttpError && err.status === 404) continue;
+        break;
+      }
+    }
+  }
+
+  if (reasoningTail) return { content: reasoningTail.slice(-400), toolCalls: [], reasoning: reasoningTail };
+  throw lastError instanceof Error ? lastError : new Error('模型接口不可用');
+}
+
 function extractOpenAIText(res: OpenAIResponse): string {
   const content = res.choices?.[0]?.message?.content;
   if (typeof content === 'string') return content;
