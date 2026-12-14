@@ -9,6 +9,7 @@ import {
   type FetchedPage,
 } from './search';
 import { fetchPageWithCookie } from './fetcher';
+import { firecrawlScrape } from './firecrawl';
 import { compressPages, dedupeResults, type PassageSource } from './context';
 
 /** 一次最多用几个改写后的查询召回（再往上 token 涨、收益递减） */
@@ -405,11 +406,19 @@ export async function runAgentTurn(
                 page = fallback;
                 via = fallback.via;
               } catch (fallbackErr) {
-                error =
-                  '官方抓取：' +
-                  (primaryErr instanceof Error ? primaryErr.message : String(primaryErr)) +
-                  '；兜底抓取：' +
-                  (fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr));
+                // 登录墙 / 强反爬：交给 Firecrawl 的浏览器渲染通道兜底
+                try {
+                  const escaped = await firecrawlScrape(item.url);
+                  page = { title: escaped.title, content: escaped.content };
+                  via = 'firecrawl';
+                } catch (fcErr) {
+                  error =
+                    '官方抓取：' +
+                    (primaryErr instanceof Error ? primaryErr.message : String(primaryErr)) +
+                    '；兜底抓取：' +
+                    (fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr)) +
+                    (fcErr instanceof Error ? `；Firecrawl：${fcErr.message}` : '');
+                }
               }
             }
 

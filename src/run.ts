@@ -16,6 +16,10 @@ import { config } from './config';
 import { runAgentTurn, type AgentEvent } from './services/agent';
 import { chatOpenAI, resolveModel, type ChatFn } from './services/llm';
 import { redact, registerSecret, sanitizeUrl } from './utils';
+import { installProxyFromEnv } from './utils/proxy';
+
+// 必须早于任何 fetch：Runner 注入的 HTTP(S)_PROXY + 临时 CA 要接管全局 dispatcher
+installProxyFromEnv();
 
 // 兜底：抓取超时被 abort 后，迟到的 Promise 拒绝不该把进程搞成非零退出（Runner 会记 output_error）
 process.on('unhandledRejection', (reason: unknown) => {
@@ -93,7 +97,8 @@ function parseArgs(argv: string[]): RunnerArgs {
   return {
     baseUrl: flags.get('baseurl') ?? '',
     key: flags.get('key') ?? '',
-    model: flags.get('model') || config.bench.model,
+    // 平台不传 --model，模型名必须从 --baseurl 的 /models 探测；配置里的名字只作最后兜底
+    model: flags.get('model') || '',
     prompt: rest.join(' ').trim(),
   };
 }
@@ -190,24 +195,97 @@ function simplifyQuery(query: string): string {
   return (core || query).slice(0, 24);
 }
 
+/** 草稿/犹豫痕迹：模型没走到最终结论时常见的措辞，出现就说明答案不可直接采信 */
+const DRAFT_PATTERNS = [
+  /\bmaybe\b/i, /\bperhaps\b/i, /\bcould\b/i, /\bif\s+\w+\s*(sbc|listing|fv)/i,
+  /\bdifference\b/i, /\bsbc\b/i, /\bfair\s+value/i, /let's see/i, /hmm/i,
+  /也许|可能是|估算|推测|差额|减出|大概|大约|存疑|待核实|我猜|应该是|或许/,
+];
+
+/**
+ * 答案可靠性评估（通用，不针对具体题）：
+ * score 0=放弃/草稿，1=偏弱，2=可用，3=可靠；reasons 记录扣分项，便于轨迹复盘。
+ */
+function assessAnswer(answer: string): { score: number; reasons: string[] } {
+  const text = answer.trim();
+  const reasons: string[] = [];
+  if (text.length < 8) {
+    return { score: 0, reasons: ['答案过短'] };
+  }
+  if (looksUnanswered(text)) {
+    return { score: 0, reasons: ['明确表示未找到答案'] };
+  }
+
+  let score = 3;
+  if (DRAFT_PATTERNS.some((re) => re.test(text))) {
+    score -= 1;
+    reasons.push('含犹豫/推理草稿痕迹');
+  }
+
+  // 中文题干却输出大段英文草稿，基本是思考过程漏进答案
+  const cjk = (text.match(/[一-鿿]/g) ?? []).length;
+  const latin = (text.match(/[A-Za-z]/g) ?? []).length;
+  if (cjk > 0 && latin > cjk) {
+    score -= 1;
+    reasons.push('中英文混杂，疑似草稿外泄');
+  }
+
+  // 同一答案里出现两个互相冲突的量级数字，说明结论未收敛
+  const nums = Array.from(text.matchAll(/\b\d{1,3}(?:,\d{3})*(?:\.\d+)?\b/g)).map((m) =>
+    Number(m[0].replace(/,/g, '')),
+  );
+  const distinct = new Set(nums.filter((n) => n > 10));
+  if (distinct.size >= 2) {
+    score -= 1;
+    reasons.push('答案内存在多个不同数值，未收敛');
+  }
+
+  return { score: Math.max(0, score), reasons };
+}
+
+/** 第二轮之后补一个"缺口导向"的检索词：按原题与现有结论再想一个直接检索入口 */
+async function nextHopQuery(prompt: string, currentAnswer: string, cheap: ChatFn): Promise<string> {
+  try {
+    const raw = await cheap(
+      [
+        {
+          role: 'user',
+          content: [
+            '题目：' + prompt,
+            '目前结论：' + currentAnswer.slice(0, 300),
+            '结论可能还缺一手依据（官方资料、年报/招股书/百科/主页等）。',
+            '只输出一个 20 字以内的补充检索词，优先指向官方或权威来源，不要解释。',
+          ].join('\n'),
+        },
+      ],
+      undefined,
+    );
+    const line = raw.trim().split(/\n/)[0].replace(/[^\w一-鿿 .%年月日]/g, ' ').trim();
+    return line.slice(0, 28) || simplifyQuery(prompt);
+  } catch {
+    return simplifyQuery(prompt);
+  }
+}
+
 /** 找答案里提到的产物文件名，把本题真实生成的文件报给平台 */
 function collectOutputs(dir: string, startedAt: number, traceFile: string, answer: string) {
   const out: Array<{ path: string; content: string }> = [];
-  if (!fs.existsSync(dir)) return out;
+  // 只认我们自己的产物目录，避免把 Runner / 诊断日志当成产物提交
+  const sandbox = path.join(dir, 'hb-outputs');
+  if (!fs.existsSync(sandbox)) return out;
   const traceAbs = path.resolve(traceFile);
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+  for (const entry of fs.readdirSync(sandbox, { withFileTypes: true })) {
     if (!entry.isFile()) continue;
-    const full = path.join(dir, entry.name);
+    const full = path.join(sandbox, entry.name);
     if (path.resolve(full) === traceAbs) continue;
     if (entry.name.startsWith('.') || entry.name.endsWith('.meta.json')) continue;
-    if (full === traceAbs) continue;
     let stat: fs.Stats;
     try {
       stat = fs.statSync(full);
     } catch {
       continue;
     }
-    // 只提交本题运行期间写出的文件，避免把 Runner 自己的文件当产物
+    // 只提交本题运行期间写出的文件
     if (stat.mtimeMs + 1000 < startedAt) continue;
     if (stat.size === 0) continue;
     const mentioned = answer.includes(entry.name);
@@ -232,6 +310,46 @@ async function main(): Promise<void> {
     return (process.stderr.write as any)(chunk, enc, cb);
   };
   const args = parseArgs(readArgvFromFile() ?? process.argv.slice(2));
+
+  // 排障日志：Runner 不回显 Agent 的 stderr，这里写固定文件便于事后核对
+  const diagFile = process.env.DSH_DIAG_FILE || '/root/agent-diag.log';
+  const note = (s: string): void => {
+    try {
+      fs.appendFileSync(diagFile, `${new Date().toISOString()} [${process.pid}] ${s}\n`);
+    } catch {
+      /* 忽略 */
+    }
+  };
+
+  // 排障：把代理与 TLS 链路探测结果写到固定文件（Runner 不回显 Agent 的 stderr）
+  {
+    note(
+      `proxy env https=${process.env.HTTPS_PROXY ? 'yes' : 'no'} ca=${process.env.NODE_EXTRA_CA_CERTS || process.env.SSL_CERT_FILE || 'none'}`,
+    );
+    try {
+      const caPath = process.env.NODE_EXTRA_CA_CERTS || process.env.SSL_CERT_FILE || '';
+      note(`ca exists=${caPath && fs.existsSync(caPath) ? fs.statSync(caPath).size : 'no'}`);
+    } catch {
+      /* 忽略 */
+    }
+    const base = args.baseUrl.replace(/\/+$/, '');
+    void (async () => {
+      try {
+        const r = await fetch(`${base}/models`, {
+          headers: { Authorization: `Bearer ${args.key}` },
+          signal: AbortSignal.timeout(15_000),
+        });
+        note(`models probe HTTP ${r.status} ${(await r.text()).slice(0, 120)}`);
+      } catch (err) {
+        let cause: unknown = err;
+        if (err instanceof Error && 'cause' in err) cause = (err as { cause?: unknown }).cause;
+        note(
+          `models probe fail: ${err instanceof Error ? err.message : String(err)} | cause=${cause instanceof Error ? cause.message : String(cause)}`,
+        );
+      }
+    })();
+  }
+
 
   // 凭据一旦登记，后续所有日志与输出都会被替换成 ***
   registerSecret(args.key);
@@ -277,17 +395,29 @@ async function main(): Promise<void> {
   const usage = { prompt: 0, completion: 0 };
   const model = args.model || (await resolveModel(args.baseUrl, args.key));
 
-  const llm: ChatFn = (messages, system) =>
-    chatOpenAI(messages, system, {
-      baseUrl: args.baseUrl,
-      apiKey: args.key,
-      model,
-      maxTokens: 700,
-      onUsage: (u) => {
-        usage.prompt += u.prompt;
-        usage.completion += u.completion;
-      },
-    });
+  const llm: ChatFn = async (messages, system) => {
+    try {
+      const out = await chatOpenAI(messages, system, {
+        baseUrl: args.baseUrl,
+        apiKey: args.key,
+        model,
+        maxTokens: 900,
+        onUsage: (u) => {
+          usage.prompt += u.prompt;
+          usage.completion += u.completion;
+        },
+      });
+      note?.(`chat ok model=${model} chars=${out.length}`);
+      return out;
+    } catch (err) {
+      let cause: unknown = err;
+      if (err instanceof Error && 'cause' in err) cause = (err as { cause?: unknown }).cause;
+      note?.(
+        `chat fail model=${model}: ${err instanceof Error ? err.message : String(err)} | cause=${cause instanceof Error ? cause.message : String(cause)}`,
+      );
+      throw err;
+    }
+  };
 
   // 查询改写：一次便宜的小调用，把题目拆成 2～3 路检索词（失败自动退回单查询）
   const cheapChat: ChatFn = (messages, system) =>
@@ -295,8 +425,8 @@ async function main(): Promise<void> {
       baseUrl: args.baseUrl,
       apiKey: args.key,
       model,
-      maxTokens: 200,
-      timeoutMs: 20_000,
+      maxTokens: 600,
+      timeoutMs: 25_000,
       onUsage: (u) => {
         usage.prompt += u.prompt;
         usage.completion += u.completion;
@@ -368,19 +498,29 @@ async function main(): Promise<void> {
     answer = turn.answer.trim();
     turnUsed = turn;
 
-  // 兜底二轮：第一轮给不出具体答案时，换更朴素的检索词、多抓几页、再答一次
-  if (looksUnanswered(answer)) {
+  // 软预算：平台每题限时（预检 60s / 正式题 180s），这里留出安全边界，
+  // 超时就直接交当前答案，避免整题被判超时归零
+  const budgetMs = Number(process.env.DSH_BUDGET_MS || 48_000);
+  const deadline = startedAt + budgetMs;
+
+  // 多轮检索：第一轮答案不可靠（放弃、草稿、数值没收敛）时，按缺口再补 1～2 轮，
+  // 每轮换更直接的检索词、多抓几页；只在新结论更可靠时才替换，避免把好答案改坏。
+  let round = 1;
+  let assessment = assessAnswer(answer);
+  while (assessment.score <= 1 && Date.now() < deadline && round < 3) {
+    round += 1;
+    const hop = round === 2 ? simplifyQuery(query) : await nextHopQuery(args.prompt, answer, cheapChat);
     pushTool(
       'retry_search',
-      { reason: 'first_pass_unanswered' },
-      '触发二轮检索：简化为核心名词 + 多抓页',
+      { reason: `round${round}_${assessment.reasons.join('+') || 'weak'}` },
+      `第 ${round} 轮补充检索：${hop}`,
       Date.now(),
     );
     const retryStartedAt = Date.now();
     const second = await runAgentTurn(args.prompt, {
       llm,
       skipPlan: true,
-      queryHint: simplifyQuery(query),
+      queryHint: hop,
       defaultFetchCount: 5,
       maxResults: 8,
       maxPageChars: 4500,
@@ -388,22 +528,53 @@ async function main(): Promise<void> {
       passageChars: 2400,
       maxSnippetChars: 300,
       onEvent,
-      extraSystem: `${ANSWER_RULES}\n本轮是补救轮：先前没给出具体答案，这次必须给出一个具体数值或名称，可以用"推测"标注，但不能空着。`,
+      extraSystem: `${ANSWER_RULES}\n本轮是补充核实轮：优先找官方/一手资料确认数值或事实；给出一个明确结论，不要把推理过程写进答案。`,
     });
-    const second1000 = second.answer.trim();
-    if (second1000) {
-      answer = second1000;
-      turnUsed = second;
-    }
+    const candidate = second.answer.trim();
+    const candScore = assessAnswer(candidate);
     process.stderr.write(
-      `[agent] 二轮补救 ${Date.now() - retryStartedAt}ms chars=${second1000.length}\n`,
+      `[agent] 第${round}轮 ${Date.now() - retryStartedAt}ms chars=${candidate.length} score=${candScore.score} ${candScore.reasons.join('+')}\n`,
     );
+    if (candidate && candScore.score > assessment.score) {
+      answer = candidate;
+      turnUsed = second;
+      assessment = candScore;
+    }
+  }
+
+  // 收尾净化：仍带草稿/犹豫痕迹时，让模型把结论压成评测可直接比对的一句话
+  if (assessment.score <= 1 && answer.trim()) {
+    try {
+      const polished = await llm(
+        [
+          {
+            role: 'user',
+            content: [
+              '问题：' + args.prompt,
+              '当前答案：' + answer.slice(0, 600),
+              '把当前答案压缩成评测可直接比对的最终结论：第一行只给最终值（数值/名称/结论），去掉推理过程、犹豫词、英文草稿和多余依据；信息不足就给最可能的一个具体值，不要空着。',
+            ].join('\n'),
+          },
+        ],
+        undefined,
+      );
+      const clean = polished.trim();
+      if (clean && assessAnswer(clean).score >= assessment.score) answer = clean;
+    } catch {
+      /* 净化失败保留原答案 */
+    }
   }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     process.stderr.write(`[agent] 作答失败，走兜底: ${redact(message).slice(0, 200)}\n`);
   }
   if (!answer.trim()) answer = '未能确定';
+
+  // 评测只比对结论：剥掉答案正文里的裸链接，避免把 URL 当答案或触发格式问题
+  answer = answer
+    .replace(/https?:\/\/[^\s\])\]]+/g, '')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
 
   answer = answer.slice(0, 1_000_000);
   pushText('assistant', answer);

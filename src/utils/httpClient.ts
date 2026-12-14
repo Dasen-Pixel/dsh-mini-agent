@@ -4,6 +4,7 @@
  * - 自动 JSON 序列化请求体 / 反序列化响应体
  * - 支持查询参数、超时（默认 10s）、自定义 headers
  */
+import { describeError, diagNote } from './diag';
 
 export interface HttpRequestOptions {
   /** 自定义请求头 */
@@ -66,22 +67,36 @@ async function request<T>(
 ): Promise<T> {
   const { timeout = DEFAULT_TIMEOUT, params, headers, signal } = options;
 
-  const response = await fetch(buildUrl(url, params), {
-    method,
-    headers: buildHeaders(body, headers),
-    body: body === undefined ? undefined : JSON.stringify(body),
-    signal: signal ?? AbortSignal.timeout(timeout),
-  });
-
-  const contentType = response.headers.get('content-type') ?? '';
-  const data: unknown = contentType.includes('application/json')
-    ? await response.json()
-    : await response.text();
-
-  if (!response.ok) {
-    throw new HttpError(response.status, response.statusText, data);
+  const finalUrl = buildUrl(url, params);
+  let host = '';
+  try {
+    host = new URL(finalUrl).host;
+  } catch {
+    host = 'bad-url';
   }
-  return data as T;
+  diagNote(`HTTP ${method} ${host} …`);
+  try {
+    const response = await fetch(finalUrl, {
+      method,
+      headers: buildHeaders(body, headers),
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: signal ?? AbortSignal.timeout(timeout),
+    });
+
+    const contentType = response.headers.get('content-type') ?? '';
+    const data: unknown = contentType.includes('application/json')
+      ? await response.json()
+      : await response.text();
+
+    diagNote(`HTTP ${method} ${host} -> ${response.status}`);
+    if (!response.ok) {
+      throw new HttpError(response.status, response.statusText, data);
+    }
+    return data as T;
+  } catch (err) {
+    if (!(err instanceof HttpError)) diagNote(`HTTP ${method} ${host} 失败: ${describeError(err)}`);
+    throw err;
+  }
 }
 
 /** 对外暴露的 HTTP 客户端，按 HTTP 方法调用 */

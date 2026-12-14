@@ -1,5 +1,6 @@
 import { config } from '../config';
 import { http, HttpError } from '../utils';
+import { describeError, diagNote } from '../utils/diag';
 
 /** 对话模型默认超时（生成式回复较慢，普通接口默认 10 秒不够） */
 const LLM_TIMEOUT = 60_000;
@@ -145,11 +146,14 @@ export async function resolveModel(baseUrl: string, apiKey: string): Promise<str
         timeout: 10_000,
       });
       const id = (res.data ?? []).map((m) => m.id).find((v): v is string => !!v);
+      diagNote(`GET ${url} -> ${String(id ?? 'no-id')}`);
       if (id) return id;
-    } catch {
+    } catch (err) {
+      diagNote(`GET ${url} fail: ${describeError(err)}`);
       // 探测失败不是错误：继续试下一个候选地址
     }
   }
+  diagNote(`模型探测全部失败，回落到配置默认 ${config.bench.model}`);
   return config.bench.model;
 }
 
@@ -187,13 +191,61 @@ export async function chatOpenAI(
     ],
   };
 
+  // 平台模型是推理型（deepseek-v4.1-flash）：max_tokens 会被 reasoning 吃掉，
+  // 文本为空时逐档放宽预算重试；仍为空则再做一次「只给结论」的收敛调用。
+  const baseTokens = endpoint.maxTokens ?? 1200;
+  const budgets = [baseTokens, Math.max(baseTokens * 3, 3200)];
+
+  const models = messages.map((m) => ({ role: m.role, content: m.content }));
+  const headers = { Authorization: `Bearer ${apiKey}` };
+  const timeout = endpoint.timeoutMs ?? LLM_TIMEOUT;
+  const urls = candidateUrls(baseUrl);
+
   let lastError: unknown;
-  for (const url of candidateUrls(baseUrl)) {
+  let reasoningTail = '';
+  for (let bi = 0; bi < budgets.length; bi += 1) {
+    for (const url of urls) {
+      try {
+        const payload = { ...body, max_tokens: budgets[bi] };
+        diagNote(`POST ${url} model=${model} max_tokens=${payload.max_tokens}`);
+        const res = await http.post<OpenAIResponse>(url, payload, { headers, timeout });
+        diagNote(`POST ${url} ok, usages=${JSON.stringify(res.usage ?? null)}`);
+        if (res.usage) {
+          endpoint.onUsage?.({
+            prompt: res.usage.prompt_tokens ?? 0,
+            completion: res.usage.completion_tokens ?? 0,
+          });
+        }
+        const text = extractOpenAIText(res).trim();
+        if (!text) {
+          const reasoning = res.choices?.[0]?.message as { reasoning_content?: string } | undefined;
+          reasoningTail = (reasoning?.reasoning_content ?? '').trim() || reasoningTail;
+          diagNote(`POST ${url} 文本为空，reasoning ${reasoningTail.length} 字`);
+          break; // 换更大预算
+        }
+        return text;
+      } catch (err) {
+        lastError = err;
+        diagNote(`POST ${url} fail: ${describeError(err)}`);
+        if (err instanceof HttpError && err.status === 404) continue;
+        break; // 额度不够：换更大预算重试
+      }
+    }
+  }
+
+  // 最后一招：明确要求「只输出结论」，预算给小，逼它先说答案
+  for (const url of urls) {
     try {
-      const res = await http.post<OpenAIResponse>(url, body, {
-        headers: { Authorization: `Bearer ${apiKey}` },
-        timeout: endpoint.timeoutMs ?? LLM_TIMEOUT,
-      });
+      const payload = {
+        ...body,
+        max_tokens: 500,
+        messages: [
+          ...models,
+          { role: 'user' as const, content: '请直接给出最终答案，不要解释推理过程，不要复述思考。' },
+        ],
+      };
+      diagNote(`POST ${url} 收敛调用`);
+      const res = await http.post<OpenAIResponse>(url, payload, { headers, timeout });
       if (res.usage) {
         endpoint.onUsage?.({
           prompt: res.usage.prompt_tokens ?? 0,
@@ -201,13 +253,21 @@ export async function chatOpenAI(
         });
       }
       const text = extractOpenAIText(res).trim();
-      if (!text) throw new Error('模型返回内容为空');
-      return text;
+      if (text) return text;
+      break;
     } catch (err) {
       lastError = err;
+      diagNote(`POST ${url} 收敛调用 fail: ${describeError(err)}`);
       if (err instanceof HttpError && err.status === 404) continue;
-      throw err;
+      break;
     }
+  }
+
+  if (reasoningTail) {
+    // 兜底：只取推理尾巴里最后一个完整句子，避免把半截思考当答案
+    const lines = reasoningTail.split(/[\n。]/).map((s) => s.trim()).filter(Boolean);
+    const last = lines.slice(-2).join('。');
+    return last.slice(-400);
   }
 
   throw lastError instanceof Error ? lastError : new Error('模型接口不可用');
