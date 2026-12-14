@@ -230,8 +230,13 @@ function assessAnswer(answer: string): { score: number; reasons: string[] } {
     reasons.push('中英文混杂，疑似草稿外泄');
   }
 
-  // 同一答案里出现两个互相冲突的量级数字，说明结论未收敛
-  const nums = Array.from(text.matchAll(/\b\d{1,3}(?:,\d{3})*(?:\.\d+)?\b/g)).map((m) =>
+  // 同一答案里出现两个互相冲突的量级数字，说明结论未收敛；
+  // 日期年份不算候选数值，避免引用资料时间被误判成“多个答案”。
+  const noDates = text
+    .replace(/\d{4}\s*[年\-/.]\s*\d{1,2}\s*[月\-/.]\s*\d{1,2}/g, ' ')
+    .replace(/\d{4}\s*[年\-/.]\s*\d{1,2}\s*月?/g, ' ')
+    .replace(/\b(?:19|20)\d{2}\b/g, ' ');
+  const nums = Array.from(noDates.matchAll(/\b\d{1,3}(?:,\d{3})*(?:\.\d+)?\b/g)).map((m) =>
     Number(m[0].replace(/,/g, '')),
   );
   const distinct = new Set(nums.filter((n) => n > 10));
