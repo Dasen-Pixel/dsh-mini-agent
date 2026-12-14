@@ -281,6 +281,8 @@ export async function chatWithTools(
       } catch (err) {
         lastError = err;
         diagNote(`tool-chat fail: ${describeError(err)}`);
+        // 403/429 是平台按题发放的额度用尽，换预算也没用：立刻放弃，别把限时耗光
+        if (err instanceof HttpError && (err.status === 403 || err.status === 429)) throw err;
         if (err instanceof HttpError && err.status === 404) continue;
         break;
       }

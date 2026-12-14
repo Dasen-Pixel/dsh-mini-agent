@@ -545,7 +545,7 @@ async function main(): Promise<void> {
   // 平台每题限时：预检 60s、正式题 180s。按最严格的预检卡预算，
   // 工具往返再多也要在 55s 内收尾，宁少搜一轮也不能超时归零。
   const budgetMs = Number(process.env.DSH_BUDGET_MS || 55_000);
-  const deadline = startedAt + Math.max(budgetMs - 13_000, 20_000);
+  const deadline = startedAt + Math.max(budgetMs - 22_000, 25_000);
 
   const endpoint = {
     baseUrl: args.baseUrl,
@@ -560,6 +560,76 @@ async function main(): Promise<void> {
   };
 
   const systemPrompt = `${BASE_SYSTEM}\n\n${ANSWER_RULES}`;
+
+  // 硬看门狗：平台预检只给 60s，工具往返一多就会被直接杀掉判死。
+  // 到点无论进行到哪一步，都按协议把手上已有的答案交出去，先保住本题。
+  let finished = false;
+  const finish = async (reason = 'normal'): Promise<void> => {
+    if (finished) return;
+    finished = true;
+    if (!answer.trim()) answer = '未能确定';
+
+    // 评测只比对结论：剥掉答案正文里的裸链接，避免把 URL 当答案或触发格式问题
+    answer = answer
+      .replace(/https?:\/\/[^\s\])\]]+/g, '')
+      .replace(/[ \t]{2,}/g, ' ')
+      .trim()
+      .slice(0, 1_000_000);
+    pushText('assistant', answer);
+
+    // 轨迹落盘：UTF-8，每行一个完整对象，不允许空行
+    fs.writeFileSync(traceFile, records.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+
+    const outputs = collectOutputs(cwd, startedAt, traceFile, answer);
+    const payload = { answer, outputs, trace: path.resolve(traceFile) };
+
+    const debugDir = process.env.DSH_DEBUG_DIR;
+    if (debugDir) {
+      try {
+        fs.mkdirSync(debugDir, { recursive: true });
+        const tag = `${new Date().toISOString().replace(/[:.]/g, '-')}-${process.pid}`;
+        fs.writeFileSync(path.join(debugDir, `${tag}-result.json`), JSON.stringify(payload, null, 2), 'utf8');
+        fs.copyFileSync(traceFile, path.join(debugDir, `${tag}-trace.jsonl`));
+        fs.writeFileSync(
+          path.join(debugDir, `${tag}-stdout.txt`),
+          `<hb_result>\n${JSON.stringify(payload)}\n</hb_result>\n`,
+          'utf8',
+        );
+      } catch (err) {
+        process.stderr.write(`[agent] 调试副本写入失败: ${redact(String(err))}\n`);
+      }
+    }
+
+    // stdout 只出现这一块：标记外的内容会被 Runner 忽略，但这里保持纯净
+    await new Promise<void>((resolve) => {
+      emittingPayload = true;
+      process.stdout.write(`<hb_result>\n${JSON.stringify(payload)}\n</hb_result>\n`, () => resolve());
+    });
+
+    process.stderr.write(
+      `[agent] ${JSON.stringify({
+        finish: reason,
+        model,
+        elapsedMs: Date.now() - startedAt,
+        promptTokens: usage.prompt,
+        completionTokens: usage.completion,
+        search: turnUsed?.search?.resultCount ?? 0,
+        fetchOk: turnUsed?.fetchStats.ok ?? 0,
+        fetchFailed: turnUsed?.fetchStats.failed ?? 0,
+        outputs: outputs.length,
+      })}\n`,
+    );
+
+    process.exitCode = 0;
+    process.exit(0);
+  };
+
+  const hardStopMs = Math.max(budgetMs - 9_000, 25_000);
+  const watchdog = setTimeout(() => {
+    process.stderr.write(`[agent] 看门狗触发(${hardStopMs}ms)，立即交卷\n`);
+    void finish('watchdog').catch(() => process.exit(0));
+  }, hardStopMs);
+  watchdog.unref?.();
 
   // 主路径：标准 ReAct —— 模型自己在对话里输出 web_search / web_fetch 调用，
   // 我们执行后把结果作为 tool 消息回填。平台的轨迹是从请求还原的，
@@ -703,70 +773,7 @@ async function main(): Promise<void> {
   }
   if (!answer.trim()) answer = '未能确定';
 
-  // 评测只比对结论：剥掉答案正文里的裸链接，避免把 URL 当答案或触发格式问题
-  answer = answer
-    .replace(/https?:\/\/[^\s\])\]]+/g, '')
-    .replace(/[ \t]{2,}/g, ' ')
-    .trim();
-
-  answer = answer.slice(0, 1_000_000);
-  pushText('assistant', answer);
-
-  // 轨迹落盘：UTF-8，每行一个完整对象，不允许空行
-  fs.writeFileSync(
-    traceFile,
-    records.map((r) => JSON.stringify(r)).join('\n') + '\n',
-    'utf8',
-  );
-
-  const outputs = collectOutputs(cwd, startedAt, traceFile, answer);
-
-  const payload = {
-    answer,
-    outputs,
-    trace: path.resolve(traceFile),
-  };
-
-  // 排障用：设置 DSH_DEBUG_DIR 后，每题的提交 JSON 与轨迹都另存一份持久副本
-  const debugDir = process.env.DSH_DEBUG_DIR;
-  if (debugDir) {
-    try {
-      fs.mkdirSync(debugDir, { recursive: true });
-      const tag = `${new Date().toISOString().replace(/[:.]/g, '-')}-${process.pid}`;
-      fs.writeFileSync(path.join(debugDir, `${tag}-result.json`), JSON.stringify(payload, null, 2), 'utf8');
-      fs.copyFileSync(traceFile, path.join(debugDir, `${tag}-trace.jsonl`));
-      fs.writeFileSync(
-        path.join(debugDir, `${tag}-stdout.txt`),
-        `<hb_result>\n${JSON.stringify(payload)}\n</hb_result>\n`,
-        'utf8',
-      );
-    } catch (err) {
-      process.stderr.write(`[agent] 调试副本写入失败: ${redact(String(err))}\n`);
-    }
-  }
-
-  // stdout 只出现这一块：标记外的内容会被 Runner 忽略，但这里保持纯净
-  // 写完再显式 exit(0)：不吃后续异步钩子，避免进程晚退或被迟到异常改成非零退出
-  await new Promise<void>((resolve) => {
-    emittingPayload = true;
-    process.stdout.write(`<hb_result>\n${JSON.stringify(payload)}\n</hb_result>\n`, () => resolve());
-  });
-
-  process.stderr.write(
-    `[agent] ${JSON.stringify({
-      model,
-      elapsedMs: Date.now() - startedAt,
-      promptTokens: usage.prompt,
-      completionTokens: usage.completion,
-      search: turnUsed?.search?.resultCount ?? 0,
-      fetchOk: turnUsed?.fetchStats.ok ?? 0,
-      fetchFailed: turnUsed?.fetchStats.failed ?? 0,
-      outputs: outputs.length,
-    })}\n`,
-  );
-
-  process.exitCode = 0;
-  process.exit(0);
+  await finish('normal');
 }
 
 main().catch((err: unknown) => {
