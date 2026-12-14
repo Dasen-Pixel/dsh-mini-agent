@@ -268,13 +268,28 @@ function latestDateIn(text: string): number | null {
 /**
  * 资料新鲜度检查（通用）：题目给了截止日期，而答案依据的资料明显早于该日期，
  * 说明缺最近一段时间的增量 —— 这类答案即使读起来很肯定也要再查。
+ * context 为本轮检索结果（日期 / 摘要 / 兜底正文）：模型常不把来源日期写进答案，
+ * 所以日期要连同检索上下文一起比对，否则旧快照会漏判。
  */
-function looksStale(prompt: string, answer: string): boolean {
+function looksStale(prompt: string, answer: string, context = ''): boolean {
   const cut = cutoffDate(prompt);
   if (!cut) return false;
-  const latest = latestDateIn(answer);
+  const latest = latestDateIn(`${answer}\n${context}`);
   if (!latest) return false;
   return cut - latest > 7 * 24 * 3600 * 1000;
+}
+
+/** 汇总本轮检索/抓取能看到的日期与片段，供新鲜度校验使用 */
+function collectContextText(turn: Awaited<ReturnType<typeof runAgentTurn>> | null): string {
+  if (!turn) return '';
+  const parts: string[] = [];
+  for (const r of turn.search?.results ?? []) {
+    parts.push(r.date ?? '', r.summary ?? '', r.snippet ?? '', r.content ?? '');
+  }
+  for (const f of turn.fetches ?? []) {
+    parts.push(f.title, f.fallbackText ?? '');
+  }
+  return parts.join('\n').slice(0, 4000);
 }
 
 /** 第二轮之后补一个"缺口导向"的检索词：按原题与现有结论再想一个直接检索入口 */
@@ -540,9 +555,10 @@ async function main(): Promise<void> {
   // 多轮检索：第一轮答案不可靠（放弃、草稿、数值没收敛）时，按缺口再补 1～2 轮，
   // 每轮换更直接的检索词、多抓几页；只在新结论更可靠时才替换，避免把好答案改坏。
   let round = 1;
+  const initialContext = collectContextText(turnUsed);
   let assessment = assessAnswer(answer);
   // 资料时间早于题目截止日 → 硬性判为不可靠：这类答案读着再肯定也缺最近增量
-  if (looksStale(args.prompt, answer)) {
+  if (looksStale(args.prompt, answer, initialContext)) {
     assessment.score = Math.min(assessment.score, 1);
     assessment.reasons.push('资料日期早于题目截止日');
   }
@@ -572,7 +588,7 @@ async function main(): Promise<void> {
     const candidate = second.answer.trim();
     const candScore = assessAnswer(candidate);
     // 新答案如果引用的资料还是那一份旧数据，说明这轮没带来增量，不加分
-    if (candidate && looksStale(args.prompt, candidate)) {
+    if (candidate && looksStale(args.prompt, candidate, collectContextText(second))) {
       candScore.score = Math.min(candScore.score, 1);
       candScore.reasons.push('资料日期早于题目截止日');
     }
