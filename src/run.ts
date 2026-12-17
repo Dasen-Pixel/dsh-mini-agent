@@ -499,13 +499,15 @@ async function main(): Promise<void> {
 
   // 收尾专用：平台的推理模型在复杂题上光思考就能吃掉上千 token（600 不够会返空），
   // 收尾这一步给足 token 与时间，别让它在最后一刻交半截草稿。
-  const finalChat: ChatFn = (messages, system) =>
+  // opts 由 finalize 传入（剩余时间 / 绝对截止）：让请求自己按时超时，不跨过收尾截止。
+  const finalChat: ChatFn = (messages, system, opts) =>
     chatOpenAI(messages, system, {
       baseUrl: args.baseUrl,
       apiKey: args.key,
       model,
       maxTokens: 3000,
-      timeoutMs: 40_000,
+      timeoutMs: opts?.timeoutMs ?? 40_000,
+      deadlineAt: opts?.deadlineAt,
       onUsage: (u) => {
         usage.prompt += u.prompt;
         usage.completion += u.completion;

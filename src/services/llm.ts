@@ -25,12 +25,20 @@ export interface ChatMsg {
   content: string | ContentPart[];
 }
 
+/** 单次对话调用的可选覆盖参数（收尾阶段用来把超时压在剩余时间之内） */
+export interface ChatCallOptions {
+  /** 覆盖本次调用的单请求超时（毫秒） */
+  timeoutMs?: number;
+  /** 本次调用的绝对截止时间戳（毫秒）：不晚于它结束，避免请求还在飞时进程就退出了 */
+  deadlineAt?: number;
+}
+
 /**
  * 对话模型通道签名。
  * - 默认实现走厂商协议（chatText，Anthropic Messages）
  * - Harness Bench 走 Runner 指定的 OpenAI 接口（chatOpenAI）
  */
-export type ChatFn = (messages: ChatMsg[], system?: string) => Promise<string>;
+export type ChatFn = (messages: ChatMsg[], system?: string, opts?: ChatCallOptions) => Promise<string>;
 
 /** 把多模态消息压平成纯文本，供不支持图片的通道兜底 */
 export function flattenContent(content: string | ContentPart[]): string {
@@ -99,6 +107,8 @@ export interface OpenAIEndpoint {
   /** 输出上限，直接决定输出 token 成本 */
   maxTokens?: number;
   timeoutMs?: number;
+  /** 绝对截止时间戳(ms)：到点后不再发起请求，单次请求的超时也不会跨过它（避免请求还在飞时进程退出） */
+  deadlineAt?: number;
   /** 每次调用后的用量回调，用于统计输入 / 输出 token */
   onUsage?: (usage: { prompt: number; completion: number }) => void;
   /**
@@ -272,6 +282,11 @@ export async function chatWithTools(
 
   const headers = { Authorization: `Bearer ${apiKey}` };
   const timeout = endpoint.timeoutMs ?? LLM_TIMEOUT;
+  /** 单次请求超时：不超过 timeoutMs，也不跨过 deadlineAt（没设 deadlineAt 就只受 timeoutMs 约束） */
+  const requestTimeout = (capMs?: number): number => {
+    const cap = endpoint.deadlineAt !== undefined ? endpoint.deadlineAt - Date.now() : Number.POSITIVE_INFINITY;
+    return Math.max(600, Math.min(timeout, cap, capMs ?? Number.POSITIVE_INFINITY));
+  };
   const urls = candidateUrls(baseUrl);
   const baseTokens = endpoint.maxTokens ?? 1200;
   const budgets = [baseTokens, Math.max(baseTokens * 3, 3200)];
@@ -291,16 +306,21 @@ export async function chatWithTools(
 
   let lastError: unknown;
   let reasoningTail = '';
-  for (const budget of budgets) {
+  // 带标签的循环：空响应 → 换下一档预算；出错 → 直接抛，绝不升预算连发失败请求
+  outer: for (const budget of budgets) {
     for (const url of urls) {
       for (let attempt = 0; attempt < 2; attempt += 1) {
         try {
+          // 已经到截止时间就不发请求了：发了也只会被超时掐断，白留一条失败记录
+          if (endpoint.deadlineAt !== undefined && endpoint.deadlineAt - Date.now() <= 500) {
+            throw lastError instanceof Error ? lastError : new Error('已到截止时间，放弃调用');
+          }
           diagNote(`POST ${url} tool-chat model=${model} max_tokens=${budget}`);
           const res = await postChatWithThinkingFallback<OpenAIToolResponse>(
             url,
             { ...body, max_tokens: budget },
             headers,
-            timeout,
+            requestTimeout(),
           );
           if (res.usage) {
             endpoint.onUsage?.({
@@ -315,19 +335,21 @@ export async function chatWithTools(
           diagNote(`tool-chat ok tools=${toolCalls.length} chars=${content.length}`);
           // 有工具调用就立刻返回；文本空且没工具，才换更大预算重试
           if (toolCalls.length > 0 || content) return { content, toolCalls, reasoning };
-          break; // 空响应：换更大预算
+          continue outer; // 空响应：换更大预算
         } catch (err) {
           lastError = err;
           diagNote(`tool-chat fail: ${describeError(err)}`);
           // 403/429 是平台按题发放的额度用尽，换预算也没用：立刻放弃，别把限时耗光
           if (err instanceof HttpError && (err.status === 403 || err.status === 429)) throw err;
-          if (err instanceof HttpError && err.status === 404) break;
-          // 网关偶发 5xx（实测遇到过 200ms 内连续 503）：稍等原样再试一次，别让一次抖动废掉整轮检索
+          if (err instanceof HttpError && err.status === 404) break; // 试下一个候选地址
+          // 网关偶发 5xx（实测遇到过 200ms 内连续 503）：同档预算稍等重试一次，别让一次抖动废掉整轮检索
           if (attempt === 0 && err instanceof HttpError && err.status >= 500) {
-            await new Promise<void>((resolve) => setTimeout(resolve, 1200));
+            await new Promise<void>((resolve) => setTimeout(resolve, 1500));
             continue;
           }
-          break;
+          // 超时 / 5xx 重试仍失败：立刻抛给上层（runReAct 会带着已收集的资料进收尾），
+          // 不要升到更大预算再发一次 —— 只会再挂一次，平台还会把本题用量记成「未知」
+          throw err;
         }
       }
     }
@@ -350,6 +372,15 @@ function extractOpenAIText(res: OpenAIResponse): string {
 /**
  * 走 OpenAI 兼容的 /chat/completions，支持「文字 + 图片」多模态输入。
  * Harness Bench 场景下，模型与令牌都由 Runner 通过 --baseurl / --key 下发。
+ *
+ * 「用量未知」的教训（第 2~4 轮跑分实测）：
+ * - 平台按题统计用量；只要这一题对模型网关有过失败请求（TimeoutError 超时中止 / 502 / 503），
+ *   这题的用量就被记成「未知」。
+ * - 平台模型是推理型（deepseek-v4.1-flash），预算会被 reasoning 吃光 → 正文为空。
+ *   之前为了拿正文把预算升到 9000 再试：9000 档实测 6 次里 4 次 40s 超时、2 次 5xx，从没产出过正文，
+ *   反而把题目送进「用量未知」。
+ * 所以这里每档预算只发一次：常规调用拿不到正文 → 只做一次「关思考」的收敛调用（800）；
+ * 还拿不到就抛错，由调用方（finalize）回落到同会话候选。绝不加预算连发。
  */
 export async function chatOpenAI(
   messages: ChatMsg[],
@@ -361,109 +392,97 @@ export async function chatOpenAI(
   if (!apiKey) throw new Error('缺少 --key 参数');
   if (!model) throw new Error('缺少模型名（--model 或 BENCH_MODEL）');
 
+  const baseTokens = endpoint.maxTokens ?? 1200;
+  const timeout = endpoint.timeoutMs ?? LLM_TIMEOUT;
+  /** 单次请求超时：不超过 timeoutMs，也不跨过 deadlineAt（没设 deadlineAt 就只受 timeoutMs 约束） */
+  const requestTimeout = (capMs?: number): number => {
+    const cap = endpoint.deadlineAt !== undefined ? endpoint.deadlineAt - Date.now() : Number.POSITIVE_INFINITY;
+    return Math.max(600, Math.min(timeout, cap, capMs ?? Number.POSITIVE_INFINITY));
+  };
+  const pastDeadline = (): boolean =>
+    endpoint.deadlineAt !== undefined && endpoint.deadlineAt - Date.now() <= 500;
+  const urls = candidateUrls(baseUrl);
+  const headers = { Authorization: `Bearer ${apiKey}` };
+  const models = messages.map((m) => ({ role: m.role, content: m.content }));
+
   const body = {
     model,
     temperature: 0.2,
-    max_tokens: endpoint.maxTokens ?? 1200,
+    max_tokens: baseTokens,
     stream: false,
     messages: [
       ...(system ? [{ role: 'system' as const, content: system }] : []),
-      ...messages.map((m) => ({ role: m.role, content: m.content })),
+      ...models,
     ],
   };
 
-  // 平台模型是推理型（deepseek-v4.1-flash）：max_tokens 会被 reasoning 吃掉，
-  // 文本为空时逐档放宽预算重试；
-  // 但放宽预算很慢（9000 档经常整个超时、正文依旧是空），所以第一档拿不到正文时，
-  // 先做一次「关思考 + 带 system」的收敛调用（实测 0.4~1.6s 就能出正文），
-  // 仍拿不到才继续加预算。
-  const baseTokens = endpoint.maxTokens ?? 1200;
-  const budgets = [baseTokens, Math.max(baseTokens * 3, 3200)];
-
-  const models = messages.map((m) => ({ role: m.role, content: m.content }));
-  const headers = { Authorization: `Bearer ${apiKey}` };
-  const timeout = endpoint.timeoutMs ?? LLM_TIMEOUT;
-  const urls = candidateUrls(baseUrl);
-
   let lastError: unknown;
-  let reasoningTail = '';
+  if (pastDeadline()) throw new Error('已到截止时间，放弃调用');
 
-  /** 收敛调用：关掉思考、带上 system，明确要求只给结论（推理模型这一步 1s 上下出正文） */
-  const converge = async (): Promise<string> => {
-    const payload = {
-      ...body,
-      max_tokens: 800,
-      thinking: { type: 'disabled' as const },
-      messages: [
-        ...(system ? [{ role: 'system' as const, content: system }] : []),
-        ...models,
-        { role: 'user' as const, content: '请直接给出最终答案，不要解释推理过程，不要复述思考。' },
-      ],
-    };
-    for (const url of urls) {
-      try {
-        diagNote(`POST ${url} 收敛调用(thinking=disabled)`);
-        const res = await postChatWithThinkingFallback<OpenAIResponse>(url, payload, headers, timeout);
-        if (res.usage) {
-          endpoint.onUsage?.({
-            prompt: res.usage.prompt_tokens ?? 0,
-            completion: res.usage.completion_tokens ?? 0,
-          });
-        }
-        const text = extractOpenAIText(res).trim();
-        diagNote(`POST ${url} 收敛调用 ok chars=${text.length}`);
-        if (text) return text;
-      } catch (err) {
-        lastError = err;
-        diagNote(`POST ${url} 收敛调用 fail: ${describeError(err)}`);
-        if (err instanceof HttpError && err.status === 404) continue;
-        break;
+  for (const url of urls) {
+    try {
+      diagNote(`POST ${url} model=${model} max_tokens=${baseTokens}`);
+      const res = await http.post<OpenAIResponse>(url, body, { headers, timeout: requestTimeout() });
+      diagNote(`POST ${url} ok, usages=${JSON.stringify(res.usage ?? null)}`);
+      if (res.usage) {
+        endpoint.onUsage?.({
+          prompt: res.usage.prompt_tokens ?? 0,
+          completion: res.usage.completion_tokens ?? 0,
+        });
       }
-    }
-    return '';
-  };
-
-  let convergedOnce = false;
-  for (let bi = 0; bi < budgets.length; bi += 1) {
-    for (const url of urls) {
-      try {
-        const payload = { ...body, max_tokens: budgets[bi] };
-        diagNote(`POST ${url} model=${model} max_tokens=${payload.max_tokens}`);
-        const res = await http.post<OpenAIResponse>(url, payload, { headers, timeout });
-        diagNote(`POST ${url} ok, usages=${JSON.stringify(res.usage ?? null)}`);
-        if (res.usage) {
-          endpoint.onUsage?.({
-            prompt: res.usage.prompt_tokens ?? 0,
-            completion: res.usage.completion_tokens ?? 0,
-          });
-        }
-        const text = extractOpenAIText(res).trim();
-        if (!text) {
-          const reasoning = res.choices?.[0]?.message as { reasoning_content?: string } | undefined;
-          reasoningTail = (reasoning?.reasoning_content ?? '').trim() || reasoningTail;
-          diagNote(`POST ${url} 文本为空，reasoning ${reasoningTail.length} 字`);
-          break; // 换更大预算
-        }
-        return text;
-      } catch (err) {
-        lastError = err;
-        diagNote(`POST ${url} fail: ${describeError(err)}`);
-        if (err instanceof HttpError && err.status === 404) continue;
-        break; // 额度不够 / 超时：换更大预算重试
-      }
-    }
-    if (bi === 0) {
-      convergedOnce = true;
-      const text = await converge();
+      const text = extractOpenAIText(res).trim();
       if (text) return text;
+      const reasoning = res.choices?.[0]?.message as { reasoning_content?: string } | undefined;
+      const tail = (reasoning?.reasoning_content ?? '').trim();
+      diagNote(`POST ${url} 文本为空，reasoning ${tail.length} 字`);
+      break; // 预算被思考吃光 → 走下面的收敛调用
+    } catch (err) {
+      lastError = err;
+      diagNote(`POST ${url} fail: ${describeError(err)}`);
+      if (err instanceof HttpError && err.status === 404) continue;
+      // 超时 / 5xx：不再升预算重试（升一档只会再挂一次，还会让本题用量变未知），交给上层兜底
+      throw err;
     }
   }
-  if (!convergedOnce) {
-    const text = await converge();
-    if (text) return text;
+
+  // 收敛调用：关思考、带 system，明确只给结论（实测 1s 上下出正文）。只发这一次，超时收紧到 20s。
+  const payload = {
+    ...body,
+    max_tokens: 800,
+    thinking: { type: 'disabled' as const },
+    messages: [
+      ...(system ? [{ role: 'system' as const, content: system }] : []),
+      ...models,
+      { role: 'user' as const, content: '请直接给出最终答案，不要解释推理过程，不要复述思考。' },
+    ],
+  };
+  for (const url of urls) {
+    try {
+      if (pastDeadline()) break;
+      diagNote(`POST ${url} 收敛调用(thinking=disabled)`);
+      const res = await postChatWithThinkingFallback<OpenAIResponse>(
+        url,
+        payload,
+        headers,
+        requestTimeout(20_000),
+      );
+      if (res.usage) {
+        endpoint.onUsage?.({
+          prompt: res.usage.prompt_tokens ?? 0,
+          completion: res.usage.completion_tokens ?? 0,
+        });
+      }
+      const text = extractOpenAIText(res).trim();
+      diagNote(`POST ${url} 收敛调用 ok chars=${text.length}`);
+      if (text) return text;
+    } catch (err) {
+      lastError = err;
+      diagNote(`POST ${url} 收敛调用 fail: ${describeError(err)}`);
+      if (err instanceof HttpError && err.status === 404) continue;
+      break;
+    }
   }
 
-  // 不再把 reasoning 尾巴当答案返回：那是思考草稿（中英文混杂、半截话），
-  // 交上去只会泄题式扣分；宁可抛错让调用方走同会话收尾。
-  throw lastError instanceof Error ? lastError : new Error('模型接口不可用');
+  // 不把 reasoning 尾巴当答案返回：那是思考草稿，交上去只会泄题式扣分；抛错让调用方走同会话候选兜底。
+  throw lastError instanceof Error ? lastError : new Error('模型未返回正文');
 }

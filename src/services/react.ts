@@ -121,10 +121,14 @@ async function runSearch(query: string, limit: number): Promise<{ text: string; 
 }
 
 async function runFetch(url: string, timeoutMs: number): Promise<{ text: string; ok: boolean }> {
+  const stopAt = Date.now() + timeoutMs;
+  // 三个阶段共享同一份时间预算：之前每个阶段都拿满 8s，外层 9s 工具超时一到，
+  // cookie 直抓 / firecrawl 兜底根本没机会跑，只会得到一个「抓取超时」。
+  const left = (): number => Math.max(400, stopAt - Date.now());
   const withTimeout = async <T>(task: Promise<T>): Promise<T> =>
     Promise.race([
       task,
-      new Promise<T>((_, reject) => setTimeout(() => reject(new Error('抓取超时')), timeoutMs)),
+      new Promise<T>((_, reject) => setTimeout(() => reject(new Error('抓取超时')), left())),
     ]);
 
   try {
@@ -227,25 +231,22 @@ async function finalize(
   //    这一步关掉思考（thinking=disabled）：1s 上下就能拿到一版来自原会话的候选答案。
   try {
     const left = Math.max(800, stopAt - Date.now());
-    const r = await withTimeout(
-      chatWithTools(
-        [
-          ...messages,
-          {
-            role: 'user',
-            content: '检索到此结束。请直接基于以上资料给出最终答案，第一行只写结论，不要再调用任何工具。',
-          },
-        ],
-        [],
+    const r = await chatWithTools(
+      [
+        ...messages,
         {
-          ...endpoint,
-          timeoutMs: Math.min(endpoint.timeoutMs ?? 15_000, left),
-          thinking: 'disabled',
+          role: 'user',
+          content: '检索到此结束。请直接基于以上资料给出最终答案，第一行只写结论，不要再调用任何工具。',
         },
-        system,
-      ),
-      left,
-      '收尾超时',
+      ],
+      [],
+      {
+        ...endpoint,
+        timeoutMs: Math.min(endpoint.timeoutMs ?? 15_000, left),
+        deadlineAt: stopAt,
+        thinking: 'disabled',
+      },
+      system,
     );
     convoAnswer = cleanFinalAnswer(r.content);
   } catch {
@@ -265,11 +266,13 @@ async function finalize(
         '请结合资料直接给出最终答案：第一行只写可直接比对的值（数值/名称/结论），不要写检索过程，' +
           '不要输出“调用工具”或任何函数调用格式，不要留空。',
       ].join('\n');
-      const text = await withTimeout(
-        cheap([{ role: 'user', content: prompt }], system),
-        Math.max(800, stopAt - Date.now()),
-        '收尾超时',
-      );
+      const remaining = Math.max(800, stopAt - Date.now());
+      // 把剩余时间当成本次调用的超时传下去：让请求自己的超时来中止（而不是外层 race 放弃后把请求晾在半空），
+      // 请求不会还挂在网上、进程就退出了（实测那样会被平台记成「用量未知」）。
+      const text = await cheap([{ role: 'user', content: prompt }], system, {
+        timeoutMs: remaining,
+        deadlineAt: stopAt,
+      });
       const clean = cleanFinalAnswer(text);
       if (clean) return clean;
     } catch {

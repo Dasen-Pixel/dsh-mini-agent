@@ -416,25 +416,40 @@ export async function searchAcross(
  * 都失败时抛错，由调用方决定是否再用 Cookie 自建抓取兜底。
  */
 export async function fetchPageAcross(url: string): Promise<FetchedPage & { via: string }> {
-  // agent2api 侧抓取若已熔断（上游只有账号型搜索来源），直接跳过，省掉一次必败的等待
-  const usable = config.search.backends.filter(
-    (b) => b !== 'agent2api' || (a2aEnabled() && a2aFetchBlocked() === null),
-  );
-  const order: SearchBackend[] = usable.length > 0 ? usable : ['deepseek'];
   const errors: string[] = [];
+  const tried = new Set<SearchBackend>();
 
-  for (const backend of order) {
+  for (const backend of config.search.backends) {
+    if (tried.has(backend)) continue;
+    tried.add(backend);
     try {
       if (backend === 'agent2api') {
+        // agent2api 侧抓取若已熔断（上游只有账号型搜索来源），直接跳过，省掉一次必败的等待
+        if (!a2aEnabled() || a2aFetchBlocked() !== null) continue;
         const page = await a2aFetch(url);
         return { ...page, via: 'agent2api' };
       }
+      // Firecrawl 抓取由 runFetch 的最后一道专门兜底负责（有每题额度控制），
+      // 这里不再顺手再跑一遍 DeepSeek fetch —— 之前 firecrawl 这个 backend 也会落到
+      // deepseekSearch.fetchPage，同一请求白等两次 6s 超时，把后面的兜底时间全吃光了。
+      if (backend === 'firecrawl') continue;
       const page = await deepseekSearch.fetchPage(url);
       return { ...page, via: 'deepseek' };
     } catch (err) {
       errors.push(`${backend}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
-  throw new Error(errors.join('；'));
+
+  // 配置里没带 deepseek 时，至少直连试一次它的 fetch，别直接放弃
+  if (!tried.has('deepseek')) {
+    try {
+      const page = await deepseekSearch.fetchPage(url);
+      return { ...page, via: 'deepseek' };
+    } catch (err) {
+      errors.push(`deepseek: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  throw new Error(errors.join('；') || '没有可用的抓取通道');
 }
 
