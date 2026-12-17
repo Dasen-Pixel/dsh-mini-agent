@@ -12,8 +12,8 @@ import { firecrawlScrape } from './firecrawl';
  * 如果代码自己偷偷发搜索请求，平台看不到任何工具调用，轨迹就是空的。
  */
 
-/** 单题最多几步工具往返，防止模型反复搜把限时吃光 */
-const MAX_STEPS = 4;
+/** 单题最多几步工具往返（还有 deadline 兜底，到点就停） */
+const MAX_STEPS = 6;
 
 /** 工具定义：只给检索类工具，不提供 bash / 文件读写（避免被随机题目诱导操作本机文件） */
 const TOOLS: ToolDef[] = [
@@ -61,10 +61,14 @@ export interface ReActOptions {
   question: string;
   endpoint: OpenAIEndpoint;
   system: string;
+  /** 收尾用的系统提示（不描述工具，明确“只能依据资料作答”）；缺省用 system */
+  finalSystem?: string;
   /** 每轮工具执行完回调，用来把 web_search / web_fetch 写进轨迹 */
   onTool: (event: ReActToolEvent) => void;
-  /** 截止时间戳（毫秒），到点就收尾 */
+  /** 检索阶段截止时间戳（毫秒），到点不再开新一轮工具调用 */
   deadline: number;
+  /** 整题硬截止（含收尾），默认 deadline + 10s */
+  hardDeadline?: number;
   /** 单次抓取超时 */
   fetchTimeoutMs?: number;
   /** 单条工具结果最多回填多少字，控制上下文体积 */
@@ -149,65 +153,130 @@ function parseArgs(raw: string): Record<string, unknown> {
   }
 }
 
-/** 收尾：不给工具，强制模型基于已有材料给结论（防止它一直想再搜） */
+/** 带超时的 Promise 竞速：任意一步超时就放弃，别让单次调用把整题限时吃光 */
+function withTimeout<T>(task: Promise<T>, ms: number, label = '超时'): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(label)), Math.max(100, ms));
+    task.then(
+      (v) => {
+        clearTimeout(timer);
+        resolve(v);
+      },
+      (e) => {
+        clearTimeout(timer);
+        reject(e);
+      },
+    );
+  });
+}
+
+/**
+ * 清掉模型模仿出来的「工具调用文本」：
+ * 收尾时模型有时会把 [调用工具 web_fetch {"url": "] 这种半截 JSON 写进正文，
+ * 这是它在沿用检索阶段的句式，不是答案 —— 必须丢弃，否则会原样提交给评测。
+ */
+function cleanFinalAnswer(raw: string): string {
+  if (!raw) return '';
+  const kept = raw
+    .replace(/\r/g, '')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+    .filter(
+      (line) =>
+        !/^[\[【]?\s*调用工具\b/.test(line) &&
+        !/^[\[【]?\s*(?:web_search|web_fetch)\s*[{\[(（]/.test(line),
+    );
+  const text = kept.join('\n').trim();
+  if (!text || /^[\s\[\]{}()（）"':,，。.\-—]+$/.test(text)) return '';
+  if (/[\[【]\s*调用工具\b/.test(text)) return '';
+  return text;
+}
+
+/** 把工具会话整理成「检索资料」纯文本（不出现工具调用句式，免得收尾模型照着模仿） */
+function buildEvidence(messages: ToolMessage[], maxChars: number): string {
+  const parts: string[] = [];
+  for (const m of messages) {
+    if (m.role === 'tool' && typeof m.content === 'string' && m.content.trim()) {
+      parts.push(`【资料${parts.length + 1}】\n${m.content.trim()}`);
+    }
+  }
+  for (const m of messages) {
+    if (m.role === 'assistant' && typeof m.content === 'string' && m.content.trim()) {
+      parts.push(`【检索笔记】\n${m.content.trim()}`);
+    }
+  }
+  return parts.join('\n\n').slice(0, maxChars);
+}
+
+/** 收尾：强制模型基于已有资料给结论（不给工具、禁止输出调用工具句式） */
 async function finalize(
+  question: string,
   messages: ToolMessage[],
   system: string,
   endpoint: OpenAIEndpoint,
   cheap: ChatFn,
+  budgetMs: number,
 ): Promise<string> {
-  try {
-    const text = await cheap(
-      [
-        ...messagesForCheap(messages),
-        {
-          role: 'user',
-          content:
-            '请基于以上检索结果直接给出最终答案。第一行只写可直接比对的值（数值/名称/结论），不要写检索过程，不要留空。',
-        },
-      ],
-      system,
-    );
-    if (text.trim()) return text.trim();
-  } catch {
-    /* 落到 endpoint 直连兜底 */
-  }
-  const r = await chatWithTools(
-    [
-      ...messages,
-      { role: 'user', content: '请直接给出最终答案，第一行只写结论。' },
-    ],
-    [],
-    endpoint,
-    system,
-  );
-  return r.content.trim();
-}
+  const stopAt = Date.now() + Math.max(1500, budgetMs);
 
-/** ChatFn 只接受 user/assistant 文本消息，这里把工具会话压平成文本 */
-function messagesForCheap(messages: ToolMessage[]): Array<{ role: 'user' | 'assistant'; content: string }> {
-  const out: Array<{ role: 'user' | 'assistant'; content: string }> = [];
-  for (const m of messages) {
-    if (m.role === 'system') continue;
-    if (m.role === 'assistant') {
-      const text = typeof m.content === 'string' ? m.content : '';
-      if (text.trim()) out.push({ role: 'assistant', content: text });
-      for (const call of m.tool_calls ?? []) {
-        out.push({ role: 'assistant', content: `[调用工具 ${call.function.name} ${call.function.arguments}]` });
-      }
-      continue;
+  // 1) 纯文本资料摘要 → cheap 模型（只喂资料，不给工具声明）
+  const evidence = buildEvidence(messages, 12000);
+  if (evidence) {
+    try {
+      const prompt = [
+        `题目：${question}`,
+        '',
+        '以下是从网上检索到的资料：',
+        evidence,
+        '',
+        '请结合资料直接给出最终答案：第一行只写可直接比对的值（数值/名称/结论），不要写检索过程，' +
+          '不要输出“调用工具”或任何函数调用格式，不要留空。',
+      ].join('\n');
+      const text = await withTimeout(
+        cheap([{ role: 'user', content: prompt }], system),
+        Math.max(800, stopAt - Date.now()),
+        '收尾超时',
+      );
+      const clean = cleanFinalAnswer(text);
+      if (clean) return clean;
+    } catch {
+      /* 落到下面：用真实 tool 消息再收尾一次 */
     }
-    if (m.role === 'tool') {
-      out.push({ role: 'assistant', content: `[工具结果]\n${typeof m.content === 'string' ? m.content : ''}` });
-      continue;
-    }
-    out.push({ role: 'user', content: typeof m.content === 'string' ? m.content : '' });
   }
-  return out;
+
+  // 2) 保留真实 tool 消息原会话，明确「检索结束，直接作答，别再调用工具」
+  try {
+    const left = Math.max(800, stopAt - Date.now());
+    const r = await withTimeout(
+      chatWithTools(
+        [
+          ...messages,
+          {
+            role: 'user',
+            content: '检索到此结束。请直接基于以上资料给出最终答案，第一行只写结论，不要再调用任何工具。',
+          },
+        ],
+        [],
+        { ...endpoint, timeoutMs: Math.min(endpoint.timeoutMs ?? 15_000, left) },
+        system,
+      ),
+      left,
+      '收尾超时',
+    );
+    const clean = cleanFinalAnswer(r.content);
+    if (clean) return clean;
+  } catch {
+    /* 收尾失败：交给调用方兜底 */
+  }
+
+  return '';
 }
 
 export async function runReAct(options: ReActOptions, cheap: ChatFn): Promise<ReActResult> {
   const { question, endpoint, system, onTool, deadline } = options;
+  const finalSystem = options.finalSystem ?? system;
+  const hardDeadline = options.hardDeadline ?? deadline + 10_000;
   const fetchTimeoutMs = options.fetchTimeoutMs ?? 8000;
   const toolResultChars = options.toolResultChars ?? 4000;
 
@@ -229,6 +298,9 @@ export async function runReAct(options: ReActOptions, cheap: ChatFn): Promise<Re
       break;
     }
 
+    // 已经到截止时间：不要再开始新一轮工具调用（否则一段慢抓取会把收尾时间吃光）
+    if (Date.now() >= deadline) break;
+
     // 把模型的调用原样回填，平台据此还原工具事件
     messages.push({ role: 'assistant', content: res.content || null, tool_calls: res.toolCalls });
 
@@ -237,6 +309,8 @@ export async function runReAct(options: ReActOptions, cheap: ChatFn): Promise<Re
       const startedAt = Date.now();
       const args = parseArgs(call.function.arguments);
       let text = '';
+      // 单次工具调用的硬上限：最多 9s（或到检索截止为止），避免慢后端把整题限时拖死
+      const toolBudget = Math.max(1500, Math.min(9_000, deadline - startedAt));
 
       if (call.function.name === 'web_search') {
         const query = String(args.query ?? '').trim();
@@ -245,7 +319,7 @@ export async function runReAct(options: ReActOptions, cheap: ChatFn): Promise<Re
           text = '缺少 query 参数。';
         } else {
           try {
-            const r = await runSearch(query, limit);
+            const r = await withTimeout(runSearch(query, limit), toolBudget, '检索超时');
             text = r.text;
             searchHits += r.count;
           } catch (err) {
@@ -259,10 +333,19 @@ export async function runReAct(options: ReActOptions, cheap: ChatFn): Promise<Re
           text = '只允许抓取公网 http(s) 地址。';
           fetchFailed += 1;
         } else {
-          const r = await runFetch(url, fetchTimeoutMs);
-          text = r.text;
-          if (r.ok) fetchOk += 1;
-          else fetchFailed += 1;
+          try {
+            const r = await withTimeout(
+              runFetch(url, Math.min(fetchTimeoutMs, toolBudget)),
+              toolBudget,
+              '抓取超时',
+            );
+            text = r.text;
+            if (r.ok) fetchOk += 1;
+            else fetchFailed += 1;
+          } catch (err) {
+            text = `抓取超时或失败：${err instanceof Error ? err.message : String(err)}`;
+            fetchFailed += 1;
+          }
         }
         onTool({ name: 'web_fetch', args: { url }, result: text.slice(0, 200), durationMs: Date.now() - startedAt });
       } else {
@@ -279,9 +362,13 @@ export async function runReAct(options: ReActOptions, cheap: ChatFn): Promise<Re
   }
 
   // 步数/时间用尽：强制收敛成答案，绝不交空
-  if (lastContent.trim()) {
-    return { answer: lastContent, steps, toolCalls, searchHits, fetchOk, fetchFailed };
-  }
-  const answer = await finalize(messages, system, endpoint, cheap);
-  return { answer, steps, toolCalls, searchHits, fetchOk, fetchFailed };
+  const leftover = Math.max(1200, hardDeadline - Date.now());
+  const answer = await finalize(question, messages, finalSystem, endpoint, cheap, leftover);
+  if (answer) return { answer, steps, toolCalls, searchHits, fetchOk, fetchFailed };
+
+  // 收尾拿不到干净答案时，退回模型在检索轮里说过的最后一句人话
+  const cleanLast = cleanFinalAnswer(lastContent);
+  if (cleanLast) return { answer: cleanLast, steps, toolCalls, searchHits, fetchOk, fetchFailed };
+
+  return { answer: '', steps, toolCalls, searchHits, fetchOk, fetchFailed };
 }

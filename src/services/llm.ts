@@ -247,8 +247,8 @@ export async function chatWithTools(
     model,
     temperature: 0.2,
     stream: false,
-    tool_choice: 'auto' as const,
-    tools,
+    // tools 为空时不要带 tools / tool_choice：部分网关会把空数组当非法参数
+    ...(tools.length > 0 ? { tool_choice: 'auto' as const, tools } : {}),
     messages: [
       ...(system ? [{ role: 'system' as const, content: system }] : []),
       ...messages,

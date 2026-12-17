@@ -216,6 +216,10 @@ function assessAnswer(answer: string): { score: number; reasons: string[] } {
   if (looksUnanswered(text)) {
     return { score: 0, reasons: ['明确表示未找到答案'] };
   }
+  // 模型把「[调用工具 web_fetch {...}]」这类句式写进正文：这不是答案，直接零分
+  if (/[\[【]\s*调用工具\b/.test(text) || /^\s*(?:web_search|web_fetch)\s*[{\[(（]/m.test(text)) {
+    return { score: 0, reasons: ['答案残留工具调用文本'] };
+  }
 
   let score = 3;
   if (DRAFT_PATTERNS.some((re) => re.test(text))) {
@@ -545,9 +549,10 @@ async function main(): Promise<void> {
   let turnUsed: Awaited<ReturnType<typeof runAgentTurn>> | null = null;
   let reactStats: Awaited<ReturnType<typeof runReAct>> | null = null;
 
-  // 平台每题限时：预检 60s、正式题 180s。按最严格的预检卡预算，
-  // 工具往返再多也要在 55s 内收尾，宁少搜一轮也不能超时归零。
-  const budgetMs = Number(process.env.DSH_BUDGET_MS || 55_000);
+  // 平台单题限时：预检（带图片的 image-001）只有 60s，正式题 180s。
+  // 预检题（题面带图）继续卡 55s；正式题放宽到 140s，让多跳题能多搜几轮。
+  const isPreflight = promptImages.length > 0;
+  const budgetMs = Number(process.env.DSH_BUDGET_MS || (isPreflight ? 55_000 : 140_000));
   const deadline = startedAt + Math.max(budgetMs - 22_000, 25_000);
 
   const endpoint = {
@@ -564,6 +569,13 @@ async function main(): Promise<void> {
 
   const systemPrompt = `${BASE_SYSTEM}\n\n${ANSWER_RULES}`;
 
+  // 收尾提示：与检索阶段的 BASE_SYSTEM 区分 —— 不能再提「可用工具」，
+  // 否则推理模型会在纯文本里模仿工具调用句式（[调用工具 web_fetch {...}]）当答案交回来。
+  const FINAL_SYSTEM = [
+    '你是检索问答助手。检索已经结束，现在只能依据对话里已有的资料作答：不能再调用任何工具，',
+    '也不能输出“调用工具”“web_search”“web_fetch”这类字样或任何 JSON 调用片段。',
+  ].join('\n') + `\n\n${ANSWER_RULES}`;
+
   // 硬看门狗：平台预检只给 60s，工具往返一多就会被直接杀掉判死。
   // 到点无论进行到哪一步，都按协议把手上已有的答案交出去，先保住本题。
   let finished = false;
@@ -571,6 +583,18 @@ async function main(): Promise<void> {
     if (finished) return;
     finished = true;
     if (!answer.trim()) answer = '未能确定';
+
+    // 最后一道护栏：模型模仿出的「[调用工具 ...]」行不是答案，提交前彻底剔除
+    answer = answer
+      .split('\n')
+      .filter(
+        (line) =>
+          !/^\s*[\[【]?\s*调用工具\b/.test(line) &&
+          !/^\s*[\[【]?\s*(?:web_search|web_fetch)\s*[{\[(（]/.test(line),
+      )
+      .join('\n')
+      .trim();
+    if (!answer) answer = '未能确定';
 
     // 评测只比对结论：剥掉答案正文里的裸链接，避免把 URL 当答案或触发格式问题
     answer = answer
@@ -643,7 +667,9 @@ async function main(): Promise<void> {
         question: args.prompt,
         endpoint,
         system: systemPrompt,
+        finalSystem: FINAL_SYSTEM,
         deadline,
+        hardDeadline: startedAt + hardStopMs - 1500,
         fetchTimeoutMs: 8000,
         toolResultChars: 4000,
         onTool: (e) => pushTool(e.name, e.args, e.result, Date.now()),
@@ -703,7 +729,7 @@ async function main(): Promise<void> {
     assessment.score = Math.min(assessment.score, 1);
     assessment.reasons.push('资料日期早于题目截止日');
   }
-  const canRetry = Date.now() - startedAt < 22_000;
+  const canRetry = Date.now() - startedAt < budgetMs * 0.45;
   while (canRetry && assessment.score <= 1 && Date.now() < deadline && round < 3) {
     round += 1;
     const hop = round === 2 ? simplifyQuery(query) : await nextHopQuery(args.prompt, answer, cheapChat);
@@ -727,7 +753,9 @@ async function main(): Promise<void> {
           ].join('\n'),
           endpoint,
           system: systemPrompt,
+          finalSystem: FINAL_SYSTEM,
           deadline,
+          hardDeadline: startedAt + hardStopMs - 1500,
           fetchTimeoutMs: 8000,
           toolResultChars: 4000,
           onTool: (e) => pushTool(e.name, e.args, e.result, Date.now()),
@@ -753,7 +781,7 @@ async function main(): Promise<void> {
   }
 
   // 收尾净化：仍带草稿/犹豫痕迹时，让模型把结论压成评测可直接比对的一句话
-  if (assessment.score <= 1 && answer.trim() && Date.now() - startedAt < 45_000) {
+  if (assessment.score <= 1 && answer.trim() && Date.now() - startedAt < budgetMs * 0.8) {
     try {
       const polished = await llm(
         [
