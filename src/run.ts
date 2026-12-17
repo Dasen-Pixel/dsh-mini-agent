@@ -496,6 +496,22 @@ async function main(): Promise<void> {
     });
   const rewriteStartedAt = Date.now();
   const queries = await decomposeQueries(args.prompt, cheapChat);
+
+  // 收尾专用：平台的推理模型在复杂题上光思考就能吃掉上千 token（600 不够会返空），
+  // 收尾这一步给足 token 与时间，别让它在最后一刻交半截草稿。
+  const finalChat: ChatFn = (messages, system) =>
+    chatOpenAI(messages, system, {
+      baseUrl: args.baseUrl,
+      apiKey: args.key,
+      model,
+      maxTokens: 3000,
+      timeoutMs: 40_000,
+      onUsage: (u) => {
+        usage.prompt += u.prompt;
+        usage.completion += u.completion;
+      },
+    });
+
   pushTool(
     'rewrite_queries',
     { query: queries.join(' | '), count: queries.length },
@@ -550,10 +566,10 @@ async function main(): Promise<void> {
   let reactStats: Awaited<ReturnType<typeof runReAct>> | null = null;
 
   // 平台单题限时：预检（带图片的 image-001）只有 60s，正式题 180s。
-  // 预检题（题面带图）继续卡 55s；正式题放宽到 140s，让多跳题能多搜几轮。
+  // 预检题（题面带图）继续卡 55s；正式题放宽到 150s，并给收尾留出 40s（推理模型收尾很慢）。
   const isPreflight = promptImages.length > 0;
-  const budgetMs = Number(process.env.DSH_BUDGET_MS || (isPreflight ? 55_000 : 140_000));
-  const deadline = startedAt + Math.max(budgetMs - 22_000, 25_000);
+  const budgetMs = Number(process.env.DSH_BUDGET_MS || (isPreflight ? 55_000 : 150_000));
+  const deadline = startedAt + Math.max(budgetMs - (isPreflight ? 22_000 : 50_000), 25_000);
 
   const endpoint = {
     baseUrl: args.baseUrl,
@@ -674,7 +690,7 @@ async function main(): Promise<void> {
         toolResultChars: 4000,
         onTool: (e) => pushTool(e.name, e.args, e.result, Date.now()),
       },
-      cheapChat,
+      finalChat,
     );
     answer = reactStats.answer.trim();
     process.stderr.write(
@@ -760,7 +776,7 @@ async function main(): Promise<void> {
           toolResultChars: 4000,
           onTool: (e) => pushTool(e.name, e.args, e.result, Date.now()),
         },
-        cheapChat,
+        finalChat,
       );
       candidate = again.answer.trim();
     } catch {
@@ -781,7 +797,7 @@ async function main(): Promise<void> {
   }
 
   // 收尾净化：仍带草稿/犹豫痕迹时，让模型把结论压成评测可直接比对的一句话
-  if (assessment.score <= 1 && answer.trim() && Date.now() - startedAt < budgetMs * 0.8) {
+  if (assessment.score <= 1 && answer.trim() && Date.now() - startedAt < budgetMs - (isPreflight ? 15_000 : 45_000)) {
     try {
       const polished = await llm(
         [
