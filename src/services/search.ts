@@ -268,6 +268,17 @@ function sourceWeight(url: string): number {
 
 type BackendRun = { name: string; list: SearchResult[] };
 
+/**
+ * 并发多后端时的总等待上限（毫秒）。
+ * 之前用 Promise.allSettled 等所有上游：最慢的一家（实测 firecrawl p90 13s、max 18s）
+ * 会把整次检索拖过工具超时（9s），结果所有上游（哪怕 0.4s 就返回的 deepseek）一起被扔掉。
+ * 现在到点就只用已返回的那几家。
+ */
+function searchDeadlineMs(): number {
+  const v = Number(process.env.SEARCH_DEADLINE_MS);
+  return Number.isFinite(v) && v > 0 ? v : 3_600;
+}
+
 async function runBackend(
   backend: SearchBackend,
   query: string,
@@ -314,11 +325,40 @@ export async function searchAcross(
       }
     }
   } else {
-    const settled = await Promise.allSettled(
-      backends.map((backend) => runBackend(backend, query, count, question)),
-    );
-    settled.forEach((item, index) => {
-      if (item.status === 'fulfilled') {
+    const limitMs = searchDeadlineMs();
+    const slots: Array<PromiseSettledResult<BackendRun> | null> = backends.map(() => null);
+    await new Promise<void>((resolve) => {
+      let pending = backends.length;
+      let done = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const finish = (): void => {
+        if (done) return;
+        done = true;
+        if (timer) clearTimeout(timer);
+        resolve();
+      };
+      timer = setTimeout(finish, limitMs);
+      backends.forEach((backend, index) => {
+        runBackend(backend, query, count, question)
+          .then(
+            (value) => {
+              slots[index] = { status: 'fulfilled', value };
+            },
+            (reason) => {
+              slots[index] = { status: 'rejected', reason };
+            },
+          )
+          .finally(() => {
+            pending -= 1;
+            if (pending === 0) finish();
+          });
+      });
+    });
+    slots.forEach((item, index) => {
+      if (item === null) {
+        // 到点还没回来：跳过这一家，不拖累其它上游已经拿到的结果
+        errors.push(`${backends[index]}: 超过 ${limitMs}ms 未返回，已跳过`);
+      } else if (item.status === 'fulfilled') {
         runs.push(item.value);
       } else {
         const reason = item.reason;

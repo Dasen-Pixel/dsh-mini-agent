@@ -2,6 +2,7 @@ import { chatWithTools, type ChatFn, type OpenAIEndpoint, type ToolCall, type To
 import { fetchPageAcross, type SearchResult } from './search';
 import { fetchPageWithCookie } from './fetcher';
 import { firecrawlScrape } from './firecrawl';
+import { describeError, diagNote } from '../utils/diag';
 
 /**
  * 标准 ReAct 工具调用循环。
@@ -219,8 +220,39 @@ async function finalize(
   budgetMs: number,
 ): Promise<string> {
   const stopAt = Date.now() + Math.max(1500, budgetMs);
+  let convoAnswer = '';
 
-  // 1) 纯文本资料摘要 → cheap 模型（只喂资料，不给工具声明）
+  // 0) 先把「最后一步的工具结果」交回原会话 —— 否则平台 trace 里最后一批 tool 事件
+  //    的 result_received 是 false（走的是全新的摘要提示，会话里从没回填过）。
+  //    这一步关掉思考（thinking=disabled）：1s 上下就能拿到一版来自原会话的候选答案。
+  try {
+    const left = Math.max(800, stopAt - Date.now());
+    const r = await withTimeout(
+      chatWithTools(
+        [
+          ...messages,
+          {
+            role: 'user',
+            content: '检索到此结束。请直接基于以上资料给出最终答案，第一行只写结论，不要再调用任何工具。',
+          },
+        ],
+        [],
+        {
+          ...endpoint,
+          timeoutMs: Math.min(endpoint.timeoutMs ?? 15_000, left),
+          thinking: 'disabled',
+        },
+        system,
+      ),
+      left,
+      '收尾超时',
+    );
+    convoAnswer = cleanFinalAnswer(r.content);
+  } catch {
+    /* 候选拿不到不影响后面 */
+  }
+
+  // 1) 纯文本资料摘要 → cheap 模型（思考模式全开，质量最好）
   const evidence = buildEvidence(messages, 12000);
   if (evidence) {
     try {
@@ -241,36 +273,13 @@ async function finalize(
       const clean = cleanFinalAnswer(text);
       if (clean) return clean;
     } catch {
-      /* 落到下面：用真实 tool 消息再收尾一次 */
+      /* 落到下面：用第 0 步的同会话候选兜底 */
     }
   }
 
-  // 2) 保留真实 tool 消息原会话，明确「检索结束，直接作答，别再调用工具」
-  try {
-    const left = Math.max(800, stopAt - Date.now());
-    const r = await withTimeout(
-      chatWithTools(
-        [
-          ...messages,
-          {
-            role: 'user',
-            content: '检索到此结束。请直接基于以上资料给出最终答案，第一行只写结论，不要再调用任何工具。',
-          },
-        ],
-        [],
-        { ...endpoint, timeoutMs: Math.min(endpoint.timeoutMs ?? 15_000, left) },
-        system,
-      ),
-      left,
-      '收尾超时',
-    );
-    const clean = cleanFinalAnswer(r.content);
-    if (clean) return clean;
-  } catch {
-    /* 收尾失败：交给调用方兜底 */
-  }
-
-  return '';
+  // 2) 摘要通道拿不到干净答案时，退回第 0 步从原会话里拿到的候选
+  diagNote(`finalize 回落同会话候选: ${convoAnswer ? 'yes' : 'no'}`);
+  return convoAnswer;
 }
 
 export async function runReAct(options: ReActOptions, cheap: ChatFn): Promise<ReActResult> {
@@ -294,7 +303,14 @@ export async function runReAct(options: ReActOptions, cheap: ChatFn): Promise<Re
     steps += 1;
     // 给这次模型调用设一个上界：最多用到检索截止（chatWithTools 内部可能重试一次，所以对半）
     const callTimeout = Math.max(4_000, Math.min(endpoint.timeoutMs ?? 45_000, Math.floor(remaining / 2)));
-    const res = await chatWithTools(messages, TOOLS, { ...endpoint, timeoutMs: callTimeout }, system);
+    let res: Awaited<ReturnType<typeof chatWithTools>>;
+    try {
+      res = await chatWithTools(messages, TOOLS, { ...endpoint, timeoutMs: callTimeout }, system);
+    } catch (err) {
+      // 模型通道偶发失败（超时/限流）：别整题崩掉，带着已收集到的资料进收尾
+      diagNote(`ReAct 第${steps}步模型调用失败: ${describeError(err)}`);
+      break;
+    }
     if (res.content.trim()) lastContent = res.content.trim();
 
     if (res.toolCalls.length === 0) {

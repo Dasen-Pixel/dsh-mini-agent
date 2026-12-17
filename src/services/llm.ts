@@ -101,6 +101,13 @@ export interface OpenAIEndpoint {
   timeoutMs?: number;
   /** 每次调用后的用量回调，用于统计输入 / 输出 token */
   onUsage?: (usage: { prompt: number; completion: number }) => void;
+  /**
+   * 思考模式开关。平台模型是推理型（deepseek-v4.1-flash）：
+   * 复杂收尾题上 reasoning 能把 max_tokens 吃光、正文为空，
+   * 这时用 thinking:{type:'disabled'} 关掉思考直接拿结论（实测 0.4s 返回）。
+   * 网关若不认这个字段（400/422），postChat 会自动去掉重试，不影响其它调用。
+   */
+  thinking?: 'disabled' | 'enabled';
 }
 
 interface OpenAIChoice {
@@ -128,6 +135,32 @@ function candidateUrls(baseUrl: string): string[] {
   const list = [`${base}/chat/completions`];
   if (!/\/v\d+$/.test(base)) list.push(`${base}/v1/chat/completions`);
   return Array.from(new Set(list));
+}
+
+/**
+ * 带 thinking 参数的请求：网关若不认这个字段（400 / 422），
+ * 去掉 thinking 原样重试一次 —— 平台网关是否透传该字段尚未确认，必须能自动退回。
+ */
+async function postChatWithThinkingFallback<T extends OpenAIResponse>(
+  url: string,
+  payload: Record<string, unknown>,
+  headers: Record<string, string>,
+  timeout: number,
+): Promise<T> {
+  try {
+    return await http.post<T>(url, payload, { headers, timeout });
+  } catch (err) {
+    if (
+      err instanceof HttpError &&
+      (err.status === 400 || err.status === 422) &&
+      payload.thinking !== undefined
+    ) {
+      const { thinking: _thinking, ...rest } = payload;
+      diagNote(`POST ${url} 带 thinking 被拒(HTTP ${err.status})，去掉后重试`);
+      return await http.post<T>(url, rest, { headers, timeout });
+    }
+    throw err;
+  }
 }
 
 /**
@@ -247,6 +280,7 @@ export async function chatWithTools(
     model,
     temperature: 0.2,
     stream: false,
+    ...(endpoint.thinking === 'disabled' ? { thinking: { type: 'disabled' as const } } : {}),
     // tools 为空时不要带 tools / tool_choice：部分网关会把空数组当非法参数
     ...(tools.length > 0 ? { tool_choice: 'auto' as const, tools } : {}),
     messages: [
@@ -262,10 +296,12 @@ export async function chatWithTools(
       for (let attempt = 0; attempt < 2; attempt += 1) {
         try {
           diagNote(`POST ${url} tool-chat model=${model} max_tokens=${budget}`);
-          const res = await http.post<OpenAIToolResponse>(url, { ...body, max_tokens: budget }, {
+          const res = await postChatWithThinkingFallback<OpenAIToolResponse>(
+            url,
+            { ...body, max_tokens: budget },
             headers,
             timeout,
-          });
+          );
           if (res.usage) {
             endpoint.onUsage?.({
               prompt: res.usage.prompt_tokens ?? 0,
@@ -297,7 +333,8 @@ export async function chatWithTools(
     }
   }
 
-  if (reasoningTail) return { content: reasoningTail.slice(-400), toolCalls: [], reasoning: reasoningTail };
+  // 不把 reasoning 尾巴当「正文」返回：它只是思考草稿，交上去就是泄题式扣分。
+  // 拿不到正文就抛错，由调用方（runReAct 的 try/catch → finalize）决定怎么收尾。
   throw lastError instanceof Error ? lastError : new Error('模型接口不可用');
 }
 
@@ -336,7 +373,10 @@ export async function chatOpenAI(
   };
 
   // 平台模型是推理型（deepseek-v4.1-flash）：max_tokens 会被 reasoning 吃掉，
-  // 文本为空时逐档放宽预算重试；仍为空则再做一次「只给结论」的收敛调用。
+  // 文本为空时逐档放宽预算重试；
+  // 但放宽预算很慢（9000 档经常整个超时、正文依旧是空），所以第一档拿不到正文时，
+  // 先做一次「关思考 + 带 system」的收敛调用（实测 0.4~1.6s 就能出正文），
+  // 仍拿不到才继续加预算。
   const baseTokens = endpoint.maxTokens ?? 1200;
   const budgets = [baseTokens, Math.max(baseTokens * 3, 3200)];
 
@@ -347,6 +387,43 @@ export async function chatOpenAI(
 
   let lastError: unknown;
   let reasoningTail = '';
+
+  /** 收敛调用：关掉思考、带上 system，明确要求只给结论（推理模型这一步 1s 上下出正文） */
+  const converge = async (): Promise<string> => {
+    const payload = {
+      ...body,
+      max_tokens: 800,
+      thinking: { type: 'disabled' as const },
+      messages: [
+        ...(system ? [{ role: 'system' as const, content: system }] : []),
+        ...models,
+        { role: 'user' as const, content: '请直接给出最终答案，不要解释推理过程，不要复述思考。' },
+      ],
+    };
+    for (const url of urls) {
+      try {
+        diagNote(`POST ${url} 收敛调用(thinking=disabled)`);
+        const res = await postChatWithThinkingFallback<OpenAIResponse>(url, payload, headers, timeout);
+        if (res.usage) {
+          endpoint.onUsage?.({
+            prompt: res.usage.prompt_tokens ?? 0,
+            completion: res.usage.completion_tokens ?? 0,
+          });
+        }
+        const text = extractOpenAIText(res).trim();
+        diagNote(`POST ${url} 收敛调用 ok chars=${text.length}`);
+        if (text) return text;
+      } catch (err) {
+        lastError = err;
+        diagNote(`POST ${url} 收敛调用 fail: ${describeError(err)}`);
+        if (err instanceof HttpError && err.status === 404) continue;
+        break;
+      }
+    }
+    return '';
+  };
+
+  let convergedOnce = false;
   for (let bi = 0; bi < budgets.length; bi += 1) {
     for (const url of urls) {
       try {
@@ -372,47 +449,21 @@ export async function chatOpenAI(
         lastError = err;
         diagNote(`POST ${url} fail: ${describeError(err)}`);
         if (err instanceof HttpError && err.status === 404) continue;
-        break; // 额度不够：换更大预算重试
+        break; // 额度不够 / 超时：换更大预算重试
       }
     }
-  }
-
-  // 最后一招：明确要求「只输出结论」，预算给小，逼它先说答案
-  for (const url of urls) {
-    try {
-      const payload = {
-        ...body,
-        max_tokens: 500,
-        messages: [
-          ...models,
-          { role: 'user' as const, content: '请直接给出最终答案，不要解释推理过程，不要复述思考。' },
-        ],
-      };
-      diagNote(`POST ${url} 收敛调用`);
-      const res = await http.post<OpenAIResponse>(url, payload, { headers, timeout });
-      if (res.usage) {
-        endpoint.onUsage?.({
-          prompt: res.usage.prompt_tokens ?? 0,
-          completion: res.usage.completion_tokens ?? 0,
-        });
-      }
-      const text = extractOpenAIText(res).trim();
+    if (bi === 0) {
+      convergedOnce = true;
+      const text = await converge();
       if (text) return text;
-      break;
-    } catch (err) {
-      lastError = err;
-      diagNote(`POST ${url} 收敛调用 fail: ${describeError(err)}`);
-      if (err instanceof HttpError && err.status === 404) continue;
-      break;
     }
   }
-
-  if (reasoningTail) {
-    // 兜底：只取推理尾巴里最后一个完整句子，避免把半截思考当答案
-    const lines = reasoningTail.split(/[\n。]/).map((s) => s.trim()).filter(Boolean);
-    const last = lines.slice(-2).join('。');
-    return last.slice(-400);
+  if (!convergedOnce) {
+    const text = await converge();
+    if (text) return text;
   }
 
+  // 不再把 reasoning 尾巴当答案返回：那是思考草稿（中英文混杂、半截话），
+  // 交上去只会泄题式扣分；宁可抛错让调用方走同会话收尾。
   throw lastError instanceof Error ? lastError : new Error('模型接口不可用');
 }
