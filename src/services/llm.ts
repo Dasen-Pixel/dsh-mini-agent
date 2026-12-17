@@ -259,32 +259,40 @@ export async function chatWithTools(
   let reasoningTail = '';
   for (const budget of budgets) {
     for (const url of urls) {
-      try {
-        diagNote(`POST ${url} tool-chat model=${model} max_tokens=${budget}`);
-        const res = await http.post<OpenAIToolResponse>(url, { ...body, max_tokens: budget }, {
-          headers,
-          timeout,
-        });
-        if (res.usage) {
-          endpoint.onUsage?.({
-            prompt: res.usage.prompt_tokens ?? 0,
-            completion: res.usage.completion_tokens ?? 0,
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          diagNote(`POST ${url} tool-chat model=${model} max_tokens=${budget}`);
+          const res = await http.post<OpenAIToolResponse>(url, { ...body, max_tokens: budget }, {
+            headers,
+            timeout,
           });
+          if (res.usage) {
+            endpoint.onUsage?.({
+              prompt: res.usage.prompt_tokens ?? 0,
+              completion: res.usage.completion_tokens ?? 0,
+            });
+          }
+          const toolCalls = extractToolCalls(res);
+          const content = extractOpenAIText(res).trim();
+          const reasoning = (res.choices?.[0]?.message?.reasoning_content ?? '').trim();
+          if (reasoning) reasoningTail = reasoning;
+          diagNote(`tool-chat ok tools=${toolCalls.length} chars=${content.length}`);
+          // 有工具调用就立刻返回；文本空且没工具，才换更大预算重试
+          if (toolCalls.length > 0 || content) return { content, toolCalls, reasoning };
+          break; // 空响应：换更大预算
+        } catch (err) {
+          lastError = err;
+          diagNote(`tool-chat fail: ${describeError(err)}`);
+          // 403/429 是平台按题发放的额度用尽，换预算也没用：立刻放弃，别把限时耗光
+          if (err instanceof HttpError && (err.status === 403 || err.status === 429)) throw err;
+          if (err instanceof HttpError && err.status === 404) break;
+          // 网关偶发 5xx（实测遇到过 200ms 内连续 503）：稍等原样再试一次，别让一次抖动废掉整轮检索
+          if (attempt === 0 && err instanceof HttpError && err.status >= 500) {
+            await new Promise<void>((resolve) => setTimeout(resolve, 1200));
+            continue;
+          }
+          break;
         }
-        const toolCalls = extractToolCalls(res);
-        const content = extractOpenAIText(res).trim();
-        const reasoning = (res.choices?.[0]?.message?.reasoning_content ?? '').trim();
-        if (reasoning) reasoningTail = reasoning;
-        diagNote(`tool-chat ok tools=${toolCalls.length} chars=${content.length}`);
-        // 有工具调用就立刻返回；文本空且没工具，才换更大预算重试
-        if (toolCalls.length > 0 || content) return { content, toolCalls, reasoning };
-      } catch (err) {
-        lastError = err;
-        diagNote(`tool-chat fail: ${describeError(err)}`);
-        // 403/429 是平台按题发放的额度用尽，换预算也没用：立刻放弃，别把限时耗光
-        if (err instanceof HttpError && (err.status === 403 || err.status === 429)) throw err;
-        if (err instanceof HttpError && err.status === 404) continue;
-        break;
       }
     }
   }

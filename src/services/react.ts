@@ -289,8 +289,12 @@ export async function runReAct(options: ReActOptions, cheap: ChatFn): Promise<Re
   let lastContent = '';
 
   while (steps < MAX_STEPS && Date.now() < deadline) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 2_500) break;
     steps += 1;
-    const res = await chatWithTools(messages, TOOLS, endpoint, system);
+    // 给这次模型调用设一个上界：最多用到检索截止（chatWithTools 内部可能重试一次，所以对半）
+    const callTimeout = Math.max(4_000, Math.min(endpoint.timeoutMs ?? 45_000, Math.floor(remaining / 2)));
+    const res = await chatWithTools(messages, TOOLS, { ...endpoint, timeoutMs: callTimeout }, system);
     if (res.content.trim()) lastContent = res.content.trim();
 
     if (res.toolCalls.length === 0) {
