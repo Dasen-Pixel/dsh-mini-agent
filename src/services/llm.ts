@@ -338,7 +338,7 @@ export async function chatWithTools(
           continue outer; // 空响应：换更大预算
         } catch (err) {
           lastError = err;
-          diagNote(`tool-chat fail: ${describeError(err)}`);
+          diagNote(`tool-chat fail: ${describeError(err)}${err instanceof HttpError && err.status === 400 ? ' | body=' + JSON.stringify(err.body ?? '').slice(0, 400) : ''}`);
           // 403/429 是平台按题发放的额度用尽，换预算也没用：立刻放弃，别把限时耗光
           if (err instanceof HttpError && (err.status === 403 || err.status === 429)) throw err;
           if (err instanceof HttpError && err.status === 404) break; // 试下一个候选地址

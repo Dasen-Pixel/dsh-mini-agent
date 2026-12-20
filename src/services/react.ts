@@ -14,7 +14,7 @@ import { describeError, diagNote } from '../utils/diag';
  */
 
 /** 单题最多几步工具往返（还有 deadline 兜底，到点就停） */
-const MAX_STEPS = 8;
+const MAX_STEPS = 6;
 
 /** 读图时下载图片的 UA */
 const IMG_UA =
@@ -166,6 +166,42 @@ function formatHints(info: { links?: Array<{ text: string; url: string }>; image
   return out.length > 0 ? '\n' + out.join('\n') : '';
 }
 
+/** 从微博链接里取出帖子 id（纯数字、12 位以上）；不是微博链接返回空串 */
+function weiboMid(url: string): string {
+  try {
+    const u = new URL(url);
+    if (!/(^|\.)weibo\.(com|cn)$/i.test(u.hostname)) return '';
+    const m = u.pathname.match(/(\d{12,})/);
+    return m ? m[1] : '';
+  } catch {
+    return '';
+  }
+}
+
+/** 新浪镜像页抓取：返回原始文本与页面线索（含配图直链）；拿不到返回 null */
+async function tryWeiboMirror(
+  mid: string,
+  left: () => number,
+  withTimeout: <T>(task: Promise<T>, ms?: number) => Promise<T>,
+): Promise<{ text: string; hints: string } | null> {
+  try {
+    const mirrorUrl = `https://www.sina.cn/news/detail/${mid}.html`;
+    const mp = await withTimeout(fetchPageAcross(mirrorUrl), left());
+    let mtext = mp.content || '';
+    let mhints = '';
+    try {
+      const mraw = await withTimeout(fetchPageRaw(mirrorUrl, Math.max(1000, Math.min(3000, left()))), left());
+      if (mraw.text.length > mtext.length) mtext = mraw.text;
+      mhints = formatHints(mraw);
+    } catch {
+      /* 镜像直抓失败不影响 */
+    }
+    return { text: mtext, hints: mhints };
+  } catch {
+    return null;
+  }
+}
+
 async function runFetch(url: string, timeoutMs: number): Promise<{ text: string; ok: boolean }> {
   const stopAt = Date.now() + timeoutMs;
   // 三个阶段共享同一份时间预算：之前每个阶段都拿满 8s，外层 9s 工具超时一到，
@@ -191,9 +227,30 @@ async function runFetch(url: string, timeoutMs: number): Promise<{ text: string;
     } catch {
       /* 直抓失败不影响主结果 */
     }
+    // 微博帖子：榜单/名单常放在配图里，主站抓取拿不到配图直链；
+    // 新浪镜像页 sina.cn/news/detail/<mid>.html 带同一份正文与配图直链 → 自动补抓一份，把图片线索并进来
+    const wbMid = weiboMid(url);
+    if (wbMid) {
+      const m = await tryWeiboMirror(wbMid, left, withTimeout);
+      if (m) {
+        if (m.hints.includes('【页面图片】')) hints += m.hints;
+        if (m.text.length > content.length + 100) content = m.text;
+      }
+    }
     // 线索放最前面：工具结果超过 4000 字会被截断（只留开头），放在末尾会被整段切掉
     return { text: `标题: ${page.title}\nURL: ${url}${hints}\n\n正文:\n${content}`, ok: true };
   } catch {
+    // 微博主站经常直接抓失败（反爬/超时）：先试新浪镜像页，拿到就返回
+    const wbMid = weiboMid(url);
+    if (wbMid) {
+      const m = await tryWeiboMirror(wbMid, left, withTimeout);
+      if (m) {
+        return {
+          text: `标题: 微博镜像页\nURL: ${url}${m.hints.includes('【页面图片】') ? m.hints : ''}\n\n正文:\n${m.text}`,
+          ok: true,
+        };
+      }
+    }
     try {
       const page = await withTimeout(fetchPageWithCookie(url), left());
       return { text: `标题: ${page.title}\nURL: ${url}\n\n${page.content}`, ok: true };
@@ -248,7 +305,7 @@ async function runImageRead(
       .filter(Boolean)
       .join('\n');
     const remain = Math.max(800, timeoutMs - 300);
-    const text = await visionChat(endpoint, prompt, dataUrl, { timeoutMs: remain, maxTokens: 900 });
+    const text = await visionChat(endpoint, prompt, dataUrl, { timeoutMs: remain, maxTokens: 1400 });
     return { text: text.slice(0, 4000), ok: true };
   } catch (err) {
     if (err instanceof Error && err.name === 'TimeoutError') return { text: '读图失败：读图超时', ok: false };
@@ -320,9 +377,11 @@ function buildEvidence(messages: ToolMessage[], maxChars: number): string {
   }
   const full = parts.join('\n\n');
   if (full.length <= maxChars) return full;
-  // 超出预算时保留**最后**的资料：模型通常在前面几轮泛搜，临到截止前才抓到真正含答案的页面，
-  // 按从头截断会把最关键的最后一批抓取结果整个丢掉。
-  return full.slice(full.length - maxChars);
+  // 超出预算时**头尾都保留**：开头是题干后第一批核心检索结果，末尾是临到截止前才抓到的页面；
+  // 只留尾（上一版的改法）会把最早搜到的关键资料整段丢掉，只留头又会丢最后一批抓取结果。
+  const headLen = Math.floor(maxChars * 0.35);
+  const tailLen = maxChars - headLen - 20;
+  return full.slice(0, headLen) + '\n\n……（中间资料略）……\n\n' + full.slice(full.length - tailLen);
 }
 
 /** 收尾：强制模型基于已有资料给结论（不给工具、禁止输出调用工具句式） */
@@ -409,6 +468,7 @@ export async function runReAct(options: ReActOptions, cheap: ChatFn): Promise<Re
   let searchHits = 0;
   let fetchOk = 0;
   let fetchFailed = 0;
+  let imageCalls = 0;
   let lastContent = '';
 
   while (steps < MAX_STEPS && Date.now() < deadline) {
@@ -487,7 +547,11 @@ export async function runReAct(options: ReActOptions, cheap: ChatFn): Promise<Re
         const q = String(args.question ?? '').trim().slice(0, 200);
         if (!isPublicHttpUrl(url)) {
           text = '只允许读取公网 http(s) 图片地址。';
+        } else if (imageCalls >= 3) {
+          // 网关多模态偶发空正文；不限次的话模型会反复重试把时间/额度耗光
+          text = '本题读图次数已达上限，不要再调用 read_image，请直接基于已有文字资料作答。';
         } else {
+          imageCalls += 1;
           // 读图比普通抓取慢（下载 + 多模态推理）：允许最多 14s，但不能越过收尾兜底时间
           const imgBudget = Math.max(2000, Math.min(14_000, hardDeadline - startedAt - 2500));
           try {
@@ -496,9 +560,10 @@ export async function runReAct(options: ReActOptions, cheap: ChatFn): Promise<Re
               imgBudget,
               '读图超时',
             );
-            text = r.text;
+            text = r.ok ? r.text : `${r.text}（读图失败，不要重复调用 read_image）`;
+            if (!r.ok && !/^读图失败/.test(text)) text = `读图失败：${text}`;
           } catch (err) {
-            text = `读图超时或失败：${err instanceof Error ? err.message : String(err)}`;
+            text = `读图超时或失败：${err instanceof Error ? err.message : String(err)}（不要重复调用 read_image）`;
           }
         }
         onTool({
