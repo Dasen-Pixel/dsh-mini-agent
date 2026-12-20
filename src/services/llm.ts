@@ -527,24 +527,34 @@ export async function visionChat(
 
   let lastError: unknown;
   for (const url of urls) {
-    try {
-      diagNote(`POST ${url} vision-chat model=${model} max_tokens=${maxTokens}`);
-      const res = await postChatWithThinkingFallback<OpenAIResponse>(url, payload, headers, timeout);
-      if (res.usage) {
-        endpoint.onUsage?.({
-          prompt: res.usage.prompt_tokens ?? 0,
-          completion: res.usage.completion_tokens ?? 0,
-        });
+    let attemptTokens = maxTokens;
+    const t0 = Date.now();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        payload.max_tokens = attemptTokens;
+        diagNote(`POST ${url} vision-chat model=${model} max_tokens=${attemptTokens}`);
+        const remain = Math.max(1200, timeout - (Date.now() - t0));
+        const res = await postChatWithThinkingFallback<OpenAIResponse>(url, payload, headers, remain);
+        if (res.usage) {
+          endpoint.onUsage?.({
+            prompt: res.usage.prompt_tokens ?? 0,
+            completion: res.usage.completion_tokens ?? 0,
+          });
+        }
+        const text = extractOpenAIText(res).trim();
+        diagNote(`vision-chat ok chars=${text.length}`);
+        if (text) return text;
+        lastError = new Error('读图返回空正文');
+        // 网关的推理型模型偶尔把 max_tokens 全花在思考上、正文为空：把预算翻倍再试一次（只一次）
+        if (attemptTokens >= 2400 || Date.now() - t0 > timeout * 0.55) break;
+        attemptTokens = Math.min(3000, attemptTokens * 2);
+      } catch (err) {
+        lastError = err;
+        diagNote(`vision-chat fail: ${describeError(err)}`);
+        // 网关不支持图片输入（4xx）或限流/5xx：不重试，直接抛给上层标注「读图失败」
+        if (err instanceof HttpError && err.status !== 404) throw err;
+        break;
       }
-      const text = extractOpenAIText(res).trim();
-      diagNote(`vision-chat ok chars=${text.length}`);
-      if (text) return text;
-      lastError = new Error('读图返回空正文');
-    } catch (err) {
-      lastError = err;
-      diagNote(`vision-chat fail: ${describeError(err)}`);
-      // 网关不支持图片输入（4xx）或限流/5xx：不重试，直接抛给上层标注「读图失败」
-      if (err instanceof HttpError && err.status !== 404) throw err;
     }
   }
   throw lastError instanceof Error ? lastError : new Error('读图调用失败');

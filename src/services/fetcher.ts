@@ -228,12 +228,19 @@ export function extractPageHints(
       const t = a.text.toLowerCase();
       for (const g of df.keys()) if (t.includes(g)) rel += 1;
     }
-    // 强线索（翻页/完整日志）权重必须高于相关性加分，否则翻页链接会被一堆命中关键词的正文链接挤出前 8
-    const score = (a.core ? 4 : a.weak ? 1 : 0) + (a.sameHost ? 1 : 0) + Math.min(2, rel);
-    return { text: a.text, url: a.url, score, order: a.order };
+    const score = (a.core ? 4 : a.weak ? 1 : 0) + (a.sameHost ? 1 : 0);
+    return { text: a.text, url: a.url, score, rel, core: a.core, order: a.order };
   });
-  scored.sort((a, b) => b.score - a.score || a.order - b.order);
-  for (const s of scored.slice(0, 8)) links.push({ text: s.text.slice(0, 56), url: s.url });
+  // 强线索（下一页/完整日志/更多）先保住前 3 个，避免被相关性排序挤出前 8 把翻页弄断；
+  // 其余名额按题干相关性得分排序（命中区分度词多的帖子/条目优先，同分再看原顺序）
+  const coreTop = scored
+    .filter((s) => s.core)
+    .sort((a, b) => b.score - a.score || a.order - b.order)
+    .slice(0, 3);
+  const restTop = scored
+    .filter((s) => !s.core)
+    .sort((a, b) => b.rel - a.rel || b.score - a.score || a.order - b.order);
+  for (const s of [...coreTop, ...restTop].slice(0, 8)) links.push({ text: s.text.slice(0, 56), url: s.url });
 
   const rawImgs: string[] = [];
   const imgRe = /<img\b[^>]*(?:src|data-src|data-original)\s*=\s*["']([^"']+)["']/gi;
