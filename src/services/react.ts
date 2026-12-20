@@ -148,9 +148,9 @@ function formatHints(info: { links?: Array<{ text: string; url: string }>; image
       '【页面内链接】' +
         info.links
           .slice(0, 8)
-          .map((l) => `${l.text.slice(0, 24)} → ${l.url}`)
+          .map((l) => `${l.text.slice(0, 48)} → ${l.url}`)
           .join(' | ')
-          .slice(0, 700),
+          .slice(0, 900),
     );
   }
   if (info.images && info.images.length > 0) {
@@ -183,6 +183,7 @@ async function tryWeiboMirror(
   mid: string,
   left: () => number,
   withTimeout: <T>(task: Promise<T>, ms?: number) => Promise<T>,
+  focus = '',
 ): Promise<{ text: string; hints: string } | null> {
   try {
     const mirrorUrl = `https://www.sina.cn/news/detail/${mid}.html`;
@@ -190,7 +191,7 @@ async function tryWeiboMirror(
     let mtext = mp.content || '';
     let mhints = '';
     try {
-      const mraw = await withTimeout(fetchPageRaw(mirrorUrl, Math.max(1000, Math.min(3000, left()))), left());
+      const mraw = await withTimeout(fetchPageRaw(mirrorUrl, Math.max(1000, Math.min(3000, left())), focus), left());
       if (mraw.text.length > mtext.length) mtext = mraw.text;
       mhints = formatHints(mraw);
     } catch {
@@ -202,7 +203,7 @@ async function tryWeiboMirror(
   }
 }
 
-async function runFetch(url: string, timeoutMs: number): Promise<{ text: string; ok: boolean }> {
+async function runFetch(url: string, timeoutMs: number, focus = ''): Promise<{ text: string; ok: boolean }> {
   const stopAt = Date.now() + timeoutMs;
   // 三个阶段共享同一份时间预算：之前每个阶段都拿满 8s，外层 9s 工具超时一到，
   // cookie 直抓 / firecrawl 兜底根本没机会跑，只会得到一个「抓取超时」。
@@ -221,7 +222,7 @@ async function runFetch(url: string, timeoutMs: number): Promise<{ text: string;
     // ① 正文里的列表/表格常被正文抽取算法丢掉（返回很短），此时用直抓的纯文本替换；
     // ② 页内「完整日志 / 下一页 / 更多」链接和配图直链（榜单图片等）→ 拼到结果末尾供后续跟进。
     try {
-      const raw = await withTimeout(fetchPageRaw(url, Math.max(1200, Math.min(4000, left()))), left());
+      const raw = await withTimeout(fetchPageRaw(url, Math.max(1200, Math.min(4000, left())), focus), left());
       if (raw.text.length > content.length + 200) content = raw.text;
       hints = formatHints(raw);
     } catch {
@@ -231,7 +232,7 @@ async function runFetch(url: string, timeoutMs: number): Promise<{ text: string;
     // 新浪镜像页 sina.cn/news/detail/<mid>.html 带同一份正文与配图直链 → 自动补抓一份，把图片线索并进来
     const wbMid = weiboMid(url);
     if (wbMid) {
-      const m = await tryWeiboMirror(wbMid, left, withTimeout);
+      const m = await tryWeiboMirror(wbMid, left, withTimeout, focus);
       if (m) {
         if (m.hints.includes('【页面图片】')) hints += m.hints;
         if (m.text.length > content.length + 100) content = m.text;
@@ -243,7 +244,7 @@ async function runFetch(url: string, timeoutMs: number): Promise<{ text: string;
     // 微博主站经常直接抓失败（反爬/超时）：先试新浪镜像页，拿到就返回
     const wbMid = weiboMid(url);
     if (wbMid) {
-      const m = await tryWeiboMirror(wbMid, left, withTimeout);
+      const m = await tryWeiboMirror(wbMid, left, withTimeout, focus);
       if (m) {
         return {
           text: `标题: 微博镜像页\nURL: ${url}${m.hints.includes('【页面图片】') ? m.hints : ''}\n\n正文:\n${m.text}`,
@@ -529,7 +530,7 @@ export async function runReAct(options: ReActOptions, cheap: ChatFn): Promise<Re
         } else {
           try {
             const r = await withTimeout(
-              runFetch(url, Math.min(fetchTimeoutMs, toolBudget)),
+              runFetch(url, Math.min(fetchTimeoutMs, toolBudget), question),
               toolBudget,
               '抓取超时',
             );

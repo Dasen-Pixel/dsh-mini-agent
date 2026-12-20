@@ -162,6 +162,7 @@ function stripTags(text: string): string {
 export function extractPageHints(
   html: string,
   pageUrl: string,
+  focus = '',
 ): { links: PageLinkHint[]; images: string[] } {
   const links: PageLinkHint[] = [];
   const images: string[] = [];
@@ -172,7 +173,7 @@ export function extractPageHints(
     /* ignore */
   }
 
-  const scored: Array<{ text: string; url: string; score: number; order: number }> = [];
+  const anchors: Array<{ text: string; url: string; sameHost: boolean; core: boolean; weak: boolean; order: number }> = [];
   const seen = new Set<string>();
   const anchorRe = /<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
   let m: RegExpExecArray | null;
@@ -189,7 +190,8 @@ export function extractPageHints(
     if (abs.protocol !== 'http:' && abs.protocol !== 'https:') continue;
     const url = abs.toString();
     if (url === pageUrl || seen.has(url)) continue;
-    const text = stripTags(m[2]).slice(0, 40);
+    // 锚文本给足 140 字：博主列表页的锚文本以「博主名 日期 来自 微博网页版」开头，帖子标题/关键词在后面
+    const text = stripTags(m[2]).slice(0, 140);
     if (text.length < 2) continue;
     const sameHost = host !== '' && abs.hostname.toLowerCase() === host;
     const target = abs.pathname + abs.search;
@@ -197,11 +199,41 @@ export function extractPageHints(
     const weak = !core && (LINK_HINT_RE.test(text) || LINK_HINT_RE.test(target));
     if (!core && !weak && !sameHost) continue;
     seen.add(url);
-    const score = (core ? 3 : weak ? 1 : 0) + (sameHost ? 1 : 0);
-    scored.push({ text, url, score, order: order++ });
+    anchors.push({ text, url, sameHost, core, weak, order: order++ });
   }
+
+  // 题干相关性加权：把题干拆成二元组，统计每个二元组在锚文本中的出现率，
+  // 出现率超过三成的「公共词」（如博主名）不计，剩下的有区分度的词命中越多分越高。
+  // 作用：列表页里有上百条链接时，把与问题最相关的那条（如「11月互动榜单」帖）顶进前 8。
+  let grams: string[] = [];
+  if (focus) {
+    const norm = focus.replace(/[\s\p{P}\p{S}]+/gu, '').toLowerCase();
+    const set = new Set<string>();
+    for (let i = 0; i + 1 < norm.length; i++) set.add(norm.slice(i, i + 2));
+    grams = Array.from(set);
+  }
+  const df = new Map<string, number>();
+  if (grams.length > 0 && anchors.length >= 6) {
+    for (const a of anchors) {
+      const t = a.text.toLowerCase();
+      for (const g of grams) if (t.includes(g)) df.set(g, (df.get(g) || 0) + 1);
+    }
+    const cap = Math.max(2, Math.floor(anchors.length * 0.3));
+    for (const g of Array.from(df.keys())) if ((df.get(g) || 0) > cap) df.delete(g);
+  }
+
+  const scored = anchors.map((a) => {
+    let rel = 0;
+    if (df.size > 0) {
+      const t = a.text.toLowerCase();
+      for (const g of df.keys()) if (t.includes(g)) rel += 1;
+    }
+    // 强线索（翻页/完整日志）权重必须高于相关性加分，否则翻页链接会被一堆命中关键词的正文链接挤出前 8
+    const score = (a.core ? 4 : a.weak ? 1 : 0) + (a.sameHost ? 1 : 0) + Math.min(2, rel);
+    return { text: a.text, url: a.url, score, order: a.order };
+  });
   scored.sort((a, b) => b.score - a.score || a.order - b.order);
-  for (const s of scored.slice(0, 8)) links.push({ text: s.text, url: s.url });
+  for (const s of scored.slice(0, 8)) links.push({ text: s.text.slice(0, 56), url: s.url });
 
   const rawImgs: string[] = [];
   const imgRe = /<img\b[^>]*(?:src|data-src|data-original)\s*=\s*["']([^"']+)["']/gi;
@@ -230,7 +262,7 @@ export function extractPageHints(
 }
 
 /** 直抓原始 HTML → 纯文本 + 页内线索（补 DeepSeek fetch 被净化掉的列表/链接/配图） */
-export async function fetchPageRaw(url: string, timeoutMs = 4500): Promise<RawPageInfo> {
+export async function fetchPageRaw(url: string, timeoutMs = 4500, focus = ''): Promise<RawPageInfo> {
   const cookie = cookieFor(url);
   const headers: Record<string, string> = {
     'User-Agent': BROWSER_UA,
@@ -242,7 +274,7 @@ export async function fetchPageRaw(url: string, timeoutMs = 4500): Promise<RawPa
   return {
     title: extractTitle(html) || url,
     text: htmlToText(html),
-    ...extractPageHints(html, url),
+    ...extractPageHints(html, url, focus),
   };
 }
 
