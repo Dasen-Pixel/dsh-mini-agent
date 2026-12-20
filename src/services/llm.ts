@@ -486,3 +486,66 @@ export async function chatOpenAI(
   // 不把 reasoning 尾巴当答案返回：那是思考草稿，交上去只会泄题式扣分；抛错让调用方走同会话候选兜底。
   throw lastError instanceof Error ? lastError : new Error('模型未返回正文');
 }
+
+/**
+ * 读图（多模态）调用：把一张图片（data URL）和问题交给 Runner 下发的模型网关。
+ * 用途：答案只存在于图片里（榜单名单、折线图、截图）时，让模型直接看图读取。
+ * - 走同一个 --baseurl / --key，用量计入本题 onUsage；
+ * - 带 thinking=disabled 提速；网关不认该字段会自动去掉重试；
+ * - 4xx（如网关不支持 image_url）不重试，直接抛错让上层标注「读图失败」。
+ */
+export async function visionChat(
+  endpoint: OpenAIEndpoint,
+  prompt: string,
+  imageDataUrl: string,
+  opts: { maxTokens?: number; timeoutMs?: number } = {},
+): Promise<string> {
+  const { baseUrl, apiKey, model } = endpoint;
+  if (!baseUrl) throw new Error('缺少 --baseurl 参数');
+  if (!apiKey) throw new Error('缺少 --key 参数');
+  if (!model) throw new Error('缺少模型名（--model 或 BENCH_MODEL）');
+  const urls = candidateUrls(baseUrl);
+  const headers = { Authorization: `Bearer ${apiKey}` };
+  const timeout = opts.timeoutMs ?? 20_000;
+  const maxTokens = opts.maxTokens ?? 900;
+  const payload: Record<string, unknown> = {
+    model,
+    temperature: 0.1,
+    max_tokens: maxTokens,
+    stream: false,
+    thinking: { type: 'disabled' as const },
+    messages: [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: prompt },
+          { type: 'image_url', image_url: { url: imageDataUrl } },
+        ],
+      },
+    ],
+  };
+
+  let lastError: unknown;
+  for (const url of urls) {
+    try {
+      diagNote(`POST ${url} vision-chat model=${model} max_tokens=${maxTokens}`);
+      const res = await postChatWithThinkingFallback<OpenAIResponse>(url, payload, headers, timeout);
+      if (res.usage) {
+        endpoint.onUsage?.({
+          prompt: res.usage.prompt_tokens ?? 0,
+          completion: res.usage.completion_tokens ?? 0,
+        });
+      }
+      const text = extractOpenAIText(res).trim();
+      diagNote(`vision-chat ok chars=${text.length}`);
+      if (text) return text;
+      lastError = new Error('读图返回空正文');
+    } catch (err) {
+      lastError = err;
+      diagNote(`vision-chat fail: ${describeError(err)}`);
+      // 网关不支持图片输入（4xx）或限流/5xx：不重试，直接抛给上层标注「读图失败」
+      if (err instanceof HttpError && err.status !== 404) throw err;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error('读图调用失败');
+}

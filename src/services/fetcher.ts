@@ -127,6 +127,125 @@ export async function fetchPageWithCookie(url: string): Promise<FetchedPage & { 
   };
 }
 
+/* ---------------------- 原始 HTML：全文 + 页内链接 + 配图直链 ---------------------- */
+
+export interface PageLinkHint {
+  text: string;
+  url: string;
+}
+
+export interface RawPageInfo {
+  title: string;
+  text: string;
+  links: PageLinkHint[];
+  images: string[];
+}
+
+/** 强线索：翻页 / 完整日志 / 更多…这类“点进去还有数据”的入口 */
+const CORE_LINK_RE = /(下一页|下页|上一页|翻页|末页|尾页|更多|全部|完整|全文|日志|记录|历史|更新|more|full|all|log|next|prev|archive)/i;
+/** 弱线索：详情 / 查看 / 下载… */
+const LINK_HINT_RE = /(列表|详情|查看|下载|details|download|page)/i;
+
+/** 图片噪声：图标、头像、二维码、像素点等 */
+const IMG_NOISE_RE =
+  /(logo|icon|avatar|favicon|sprite|placeholder|blank|spacer|pixel|qrcode|qr_|emoji|badge|button|loading|default\.(png|gif)|1x1|\.svg|\.ico)(\b|$|\/|\?)/i;
+
+function stripTags(text: string): string {
+  return decodeEntities(text.replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * 从原始 HTML 中抽取「值得继续跟进」的同域链接与正文配图直链。
+ * 用途：DeepSeek fetch 返回的 Markdown 会把超链接、配图全部净化掉，
+ * 导致「完整日志 / 下一页 / 榜单图片」这类线索丢失，agent 只能瞎猜 URL。
+ */
+export function extractPageHints(
+  html: string,
+  pageUrl: string,
+): { links: PageLinkHint[]; images: string[] } {
+  const links: PageLinkHint[] = [];
+  const images: string[] = [];
+  let host = '';
+  try {
+    host = new URL(pageUrl).hostname.toLowerCase();
+  } catch {
+    /* ignore */
+  }
+
+  const scored: Array<{ text: string; url: string; score: number; order: number }> = [];
+  const seen = new Set<string>();
+  const anchorRe = /<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+  let m: RegExpExecArray | null;
+  let order = 0;
+  while ((m = anchorRe.exec(html)) !== null) {
+    const href = decodeEntities(m[1]).trim();
+    if (!href || /^(javascript|mailto|tel|data):/i.test(href) || href.startsWith('#')) continue;
+    let abs: URL;
+    try {
+      abs = new URL(href, pageUrl);
+    } catch {
+      continue;
+    }
+    if (abs.protocol !== 'http:' && abs.protocol !== 'https:') continue;
+    const url = abs.toString();
+    if (url === pageUrl || seen.has(url)) continue;
+    const text = stripTags(m[2]).slice(0, 40);
+    if (text.length < 2) continue;
+    const sameHost = host !== '' && abs.hostname.toLowerCase() === host;
+    const target = abs.pathname + abs.search;
+    const core = CORE_LINK_RE.test(text) || CORE_LINK_RE.test(target);
+    const weak = !core && (LINK_HINT_RE.test(text) || LINK_HINT_RE.test(target));
+    if (!core && !weak && !sameHost) continue;
+    seen.add(url);
+    const score = (core ? 3 : weak ? 1 : 0) + (sameHost ? 1 : 0);
+    scored.push({ text, url, score, order: order++ });
+  }
+  scored.sort((a, b) => b.score - a.score || a.order - b.order);
+  for (const s of scored.slice(0, 8)) links.push({ text: s.text, url: s.url });
+
+  const rawImgs: string[] = [];
+  const imgRe = /<img\b[^>]*(?:src|data-src|data-original)\s*=\s*["']([^"']+)["']/gi;
+  while ((m = imgRe.exec(html)) !== null) rawImgs.push(decodeEntities(m[1]).trim());
+  const metaRe =
+    /<meta[^>]+(?:property|name)=["'](?:og:image(?::url)?|twitter:image)["'][^>]*content=["']([^"']+)["']/gi;
+  while ((m = metaRe.exec(html)) !== null) rawImgs.push(decodeEntities(m[1]).trim());
+  const seenImg = new Set<string>();
+  for (const raw of rawImgs) {
+    if (!raw || /^data:/i.test(raw)) continue;
+    let abs: URL;
+    try {
+      abs = new URL(raw, pageUrl);
+    } catch {
+      continue;
+    }
+    if (abs.protocol !== 'http:' && abs.protocol !== 'https:') continue;
+    if (abs.protocol === 'http:') abs.protocol = 'https:';
+    const u = abs.toString();
+    if (IMG_NOISE_RE.test(u) || seenImg.has(u)) continue;
+    seenImg.add(u);
+    images.push(u);
+    if (images.length >= 5) break;
+  }
+  return { links, images };
+}
+
+/** 直抓原始 HTML → 纯文本 + 页内线索（补 DeepSeek fetch 被净化掉的列表/链接/配图） */
+export async function fetchPageRaw(url: string, timeoutMs = 4500): Promise<RawPageInfo> {
+  const cookie = cookieFor(url);
+  const headers: Record<string, string> = {
+    'User-Agent': BROWSER_UA,
+    Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+  };
+  if (cookie) headers.Cookie = cookie;
+  const html = String(await http.get<string>(url, { headers, timeout: timeoutMs }));
+  return {
+    title: extractTitle(html) || url,
+    text: htmlToText(html),
+    ...extractPageHints(html, url),
+  };
+}
+
 /** 抓 PDF 并抽出文本（超过 maxPages 的部分不要，避免正文超长） */
 async function fetchPdfText(
   url: string,

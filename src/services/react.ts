@@ -1,6 +1,6 @@
-import { chatWithTools, type ChatFn, type OpenAIEndpoint, type ToolCall, type ToolDef, type ToolMessage } from './llm';
+import { chatWithTools, visionChat, type ChatFn, type OpenAIEndpoint, type ToolCall, type ToolDef, type ToolMessage } from './llm';
 import { fetchPageAcross, type SearchResult } from './search';
-import { fetchPageWithCookie } from './fetcher';
+import { fetchPageWithCookie, fetchPageRaw } from './fetcher';
 import { firecrawlScrape } from './firecrawl';
 import { describeError, diagNote } from '../utils/diag';
 
@@ -14,7 +14,11 @@ import { describeError, diagNote } from '../utils/diag';
  */
 
 /** 单题最多几步工具往返（还有 deadline 兜底，到点就停） */
-const MAX_STEPS = 6;
+const MAX_STEPS = 8;
+
+/** 读图时下载图片的 UA */
+const IMG_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36';
 
 /** 工具定义：只给检索类工具，不提供 bash / 文件读写（避免被随机题目诱导操作本机文件） */
 const TOOLS: ToolDef[] = [
@@ -44,6 +48,22 @@ const TOOLS: ToolDef[] = [
         type: 'object',
         properties: {
           url: { type: 'string', description: '要抓取的 http(s) 网址' },
+        },
+        required: ['url'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'read_image',
+      description:
+        '读取一张图片里的文字或图表内容（多模态看图）。当网页正文没写答案、但页面配图/榜单图片/折线图/截图中可能有答案时使用（图片直链来自抓取结果里的【页面图片】）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          url: { type: 'string', description: '图片的 http(s) 直链' },
+          question: { type: 'string', description: '要从图片里读取什么（默认沿用题目）' },
         },
         required: ['url'],
       },
@@ -120,12 +140,38 @@ async function runSearch(query: string, limit: number): Promise<{ text: string; 
   return { text: formatSearchResults(items, 6000), count: items.length };
 }
 
+/** 把页内链接 / 配图线索拼成简短附录（控制字数，避免撑爆工具结果） */
+function formatHints(info: { links?: Array<{ text: string; url: string }>; images?: string[] }): string {
+  const out: string[] = [];
+  if (info.links && info.links.length > 0) {
+    out.push(
+      '【页面内链接】' +
+        info.links
+          .slice(0, 8)
+          .map((l) => `${l.text.slice(0, 24)} → ${l.url}`)
+          .join(' | ')
+          .slice(0, 700),
+    );
+  }
+  if (info.images && info.images.length > 0) {
+    out.push(
+      '【页面图片】' +
+        info.images
+          .slice(0, 5)
+          .join(' | ')
+          .slice(0, 700) +
+        '\n（若正文没有答案，可用 read_image 读取图片里的文字/图表）',
+    );
+  }
+  return out.length > 0 ? '\n' + out.join('\n') : '';
+}
+
 async function runFetch(url: string, timeoutMs: number): Promise<{ text: string; ok: boolean }> {
   const stopAt = Date.now() + timeoutMs;
   // 三个阶段共享同一份时间预算：之前每个阶段都拿满 8s，外层 9s 工具超时一到，
   // cookie 直抓 / firecrawl 兜底根本没机会跑，只会得到一个「抓取超时」。
   const left = (): number => Math.max(400, stopAt - Date.now());
-  const withTimeout = async <T>(task: Promise<T>): Promise<T> =>
+  const withTimeout = async <T>(task: Promise<T>, _ms?: number): Promise<T> =>
     Promise.race([
       task,
       new Promise<T>((_, reject) => setTimeout(() => reject(new Error('抓取超时')), left())),
@@ -133,19 +179,80 @@ async function runFetch(url: string, timeoutMs: number): Promise<{ text: string;
 
   try {
     const page = await withTimeout(fetchPageAcross(url));
-    return { text: `标题: ${page.title}\nURL: ${url}\n\n${page.content}`, ok: true };
+    let content = page.content;
+    let hints = '';
+    // 直抓原始 HTML 补两样 DeepSeek fetch 会丢掉的东西：
+    // ① 正文里的列表/表格常被正文抽取算法丢掉（返回很短），此时用直抓的纯文本替换；
+    // ② 页内「完整日志 / 下一页 / 更多」链接和配图直链（榜单图片等）→ 拼到结果末尾供后续跟进。
+    try {
+      const raw = await withTimeout(fetchPageRaw(url, Math.max(1200, Math.min(4000, left()))), left());
+      if (raw.text.length > content.length + 200) content = raw.text;
+      hints = formatHints(raw);
+    } catch {
+      /* 直抓失败不影响主结果 */
+    }
+    // 线索放最前面：工具结果超过 4000 字会被截断（只留开头），放在末尾会被整段切掉
+    return { text: `标题: ${page.title}\nURL: ${url}${hints}\n\n正文:\n${content}`, ok: true };
   } catch {
     try {
-      const page = await withTimeout(fetchPageWithCookie(url));
+      const page = await withTimeout(fetchPageWithCookie(url), left());
       return { text: `标题: ${page.title}\nURL: ${url}\n\n${page.content}`, ok: true };
     } catch {
       try {
-        const page = await withTimeout(firecrawlScrape(url));
+        const page = await withTimeout(firecrawlScrape(url), left());
         return { text: `标题: ${page.title}\nURL: ${url}\n\n${page.content}`, ok: true };
       } catch (err) {
         return { text: `抓取失败：${err instanceof Error ? err.message : String(err)}`, ok: false };
       }
     }
+  }
+}
+
+/**
+ * 读图：下载图片 → 以 data URL 交给 Runner 下发的多模态模型读取。
+ * 图片可能来自微博/新浪等 CDN，带浏览器 UA 与对应 Referer 才能下下来。
+ */
+async function runImageRead(
+  url: string,
+  question: string,
+  endpoint: OpenAIEndpoint,
+  timeoutMs: number,
+): Promise<{ text: string; ok: boolean }> {
+  try {
+    let origin = '';
+    try {
+      origin = new URL(url).origin + '/';
+    } catch {
+      /* ignore */
+    }
+    const res = await fetch(url, {
+      headers: { 'User-Agent': IMG_UA, Accept: 'image/*,*/*;q=0.8', Referer: origin },
+      signal: AbortSignal.timeout(Math.max(800, timeoutMs)),
+    });
+    if (!res.ok) return { text: `读图失败：图片下载 HTTP ${res.status}`, ok: false };
+    const type = (res.headers.get('content-type') || '').toLowerCase();
+    if (type && !/^image\//i.test(type) && !type.includes('octet-stream')) {
+      return { text: `读图失败：该链接不是图片（${type.slice(0, 40)}）`, ok: false };
+    }
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length === 0) return { text: '读图失败：图片为空', ok: false };
+    if (buf.length > 4_000_000) return { text: `读图失败：图片过大（${buf.length} 字节）`, ok: false };
+    const mime = /^image\//i.test(type) ? type.split(';')[0] : 'image/jpeg';
+    const dataUrl = `data:${mime};base64,${buf.toString('base64')}`;
+    const prompt = [
+      '请仔细看这张图片，忠实读取其中的可见文字与图表信息（这通常是一张网页配图/榜单/折线图）。',
+      '要求：文字、昵称、数字原样照抄（保留大小写、符号、标点）；有排名/榜单就按名次列出；有折线图就说清每条线的名称、各数据点位置与高低关系。',
+      '不要猜测、不要编造图片里没有的内容；看不清就说明看不清。',
+      question ? `需要回答的问题：${question}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+    const remain = Math.max(800, timeoutMs - 300);
+    const text = await visionChat(endpoint, prompt, dataUrl, { timeoutMs: remain, maxTokens: 900 });
+    return { text: text.slice(0, 4000), ok: true };
+  } catch (err) {
+    if (err instanceof Error && err.name === 'TimeoutError') return { text: '读图失败：读图超时', ok: false };
+    return { text: `读图失败：${err instanceof Error ? err.message : String(err)}`, ok: false };
   }
 }
 
@@ -190,7 +297,7 @@ function cleanFinalAnswer(raw: string): string {
     .filter(
       (line) =>
         !/^[\[【]?\s*调用工具\b/.test(line) &&
-        !/^[\[【]?\s*(?:web_search|web_fetch)\s*[{\[(（]/.test(line),
+        !/^[\[【]?\s*(?:web_search|web_fetch|read_image)\s*[{\[(（]/.test(line),
     );
   const text = kept.join('\n').trim();
   if (!text || /^[\s\[\]{}()（）"':,，。.\-—]+$/.test(text)) return '';
@@ -211,7 +318,11 @@ function buildEvidence(messages: ToolMessage[], maxChars: number): string {
       parts.push(`【检索笔记】\n${m.content.trim()}`);
     }
   }
-  return parts.join('\n\n').slice(0, maxChars);
+  const full = parts.join('\n\n');
+  if (full.length <= maxChars) return full;
+  // 超出预算时保留**最后**的资料：模型通常在前面几轮泛搜，临到截止前才抓到真正含答案的页面，
+  // 按从头截断会把最关键的最后一批抓取结果整个丢掉。
+  return full.slice(full.length - maxChars);
 }
 
 /** 收尾：强制模型基于已有资料给结论（不给工具、禁止输出调用工具句式） */
@@ -371,6 +482,31 @@ export async function runReAct(options: ReActOptions, cheap: ChatFn): Promise<Re
           }
         }
         onTool({ name: 'web_fetch', args: { url }, result: text.slice(0, 200), durationMs: Date.now() - startedAt });
+      } else if (call.function.name === 'read_image') {
+        const url = String(args.url ?? '').trim();
+        const q = String(args.question ?? '').trim().slice(0, 200);
+        if (!isPublicHttpUrl(url)) {
+          text = '只允许读取公网 http(s) 图片地址。';
+        } else {
+          // 读图比普通抓取慢（下载 + 多模态推理）：允许最多 14s，但不能越过收尾兜底时间
+          const imgBudget = Math.max(2000, Math.min(14_000, hardDeadline - startedAt - 2500));
+          try {
+            const r = await withTimeout(
+              runImageRead(url, q || question, endpoint, imgBudget - 200),
+              imgBudget,
+              '读图超时',
+            );
+            text = r.text;
+          } catch (err) {
+            text = `读图超时或失败：${err instanceof Error ? err.message : String(err)}`;
+          }
+        }
+        onTool({
+          name: 'read_image',
+          args: { url: url.slice(0, 300), question: q },
+          result: text.slice(0, 300),
+          durationMs: Date.now() - startedAt,
+        });
       } else {
         text = `未知工具：${call.function.name}`;
       }
