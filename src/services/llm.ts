@@ -332,7 +332,7 @@ export async function chatWithTools(
           const content = extractOpenAIText(res).trim();
           const reasoning = (res.choices?.[0]?.message?.reasoning_content ?? '').trim();
           if (reasoning) reasoningTail = reasoning;
-          diagNote(`tool-chat ok tools=${toolCalls.length} chars=${content.length}`);
+          diagNote(`tool-chat ok tools=${toolCalls.length} chars=${content.length} prompt=${res.usage?.prompt_tokens ?? '?'} completion=${res.usage?.completion_tokens ?? '?'}`);
           // 有工具调用就立刻返回；文本空且没工具，才换更大预算重试
           if (toolCalls.length > 0 || content) return { content, toolCalls, reasoning };
           continue outer; // 空响应：换更大预算
