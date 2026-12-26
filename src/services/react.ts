@@ -471,10 +471,28 @@ export async function runReAct(options: ReActOptions, cheap: ChatFn): Promise<Re
   let fetchFailed = 0;
   let imageCalls = 0;
   let lastContent = '';
+  let timeNudge = 0;
 
   while (steps < MAX_STEPS && Date.now() < deadline) {
     const remaining = deadline - Date.now();
     if (remaining <= 2_500) break;
+    // 时间预算提示（借鉴公开同学 agent 的做法）：把剩余秒数告诉模型，避免它一直「再搜一次」把时间烧光。
+    // 分两档各提醒一次：<35s 催收口，<15s 要求停工具直接作答。
+    if (steps >= 1) {
+      if (remaining < 15_000 && timeNudge < 2) {
+        timeNudge = 2;
+        messages.push({
+          role: 'user',
+          content: `（时间提示：只剩约 ${Math.max(1, Math.round(remaining / 1000))} 秒，立即停止调用工具，直接用已有资料输出最终答案。）`,
+        });
+      } else if (remaining < 35_000 && timeNudge < 1) {
+        timeNudge = 1;
+        messages.push({
+          role: 'user',
+          content: `（时间提示：剩余约 ${Math.round(remaining / 1000)} 秒，最多再调用 1 次工具，然后必须直接输出最终答案。）`,
+        });
+      }
+    }
     steps += 1;
     // 给这次模型调用设一个上界：最多用到检索截止（chatWithTools 内部可能重试一次，所以对半）
     const callTimeout = Math.max(4_000, Math.min(endpoint.timeoutMs ?? 45_000, Math.floor(remaining / 2)));

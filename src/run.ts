@@ -180,7 +180,7 @@ async function decomposeQueries(prompt: string, cheap: ChatFn): Promise<string[]
 
 /** 第一轮没给出具体答案的判断：这类回答在评测里等于放弃，必然判错 */
 function looksUnanswered(answer: string): boolean {
-  if (answer.trim().length < 8) return true;
+  // 短答案（如 "16"、"3%"、"军事"）是合法答案，不能因为短就当成放弃；只认「没找到」这类措辞
   return /未检索到|未找到|未能找到|无法确定|无法给出|找不到|暂无相关|没有相关(资料|信息)|未能确定|无法回答/.test(
     answer.slice(0, 200),
   );
@@ -210,8 +210,10 @@ const DRAFT_PATTERNS = [
 function assessAnswer(answer: string): { score: number; reasons: string[] } {
   const text = answer.trim();
   const reasons: string[] = [];
-  if (text.length < 8) {
-    return { score: 0, reasons: ['答案过短'] };
+  // 短答案（如 "16"、"3%"、"军事"）是常见合法答案，不能因为短就判 0 分去触发补查：
+  // 之前 <8 字一律判 0，导致一半的题白跑两轮补查（既费 token 又可能被补查改坏）。
+  if (!text) {
+    return { score: 0, reasons: ['空答案'] };
   }
   if (looksUnanswered(text)) {
     return { score: 0, reasons: ['明确表示未找到答案'] };
@@ -580,6 +582,22 @@ async function main(): Promise<void> {
     '- 只输出一行：答案之后不要换行、不要附依据或链接列表。',
   ].join('\n');
 
+  // 取证规则（参考公开同学 agent 的踩坑总结整理成通用条款，不针对任何具体题）：
+  // 检索阶段怎么找、拿到资料怎么比对，都按这些来。
+  const EVIDENCE_RULES = [
+    '取证规则（检索和作答都要遵守）：',
+    '- 原文优先：以官方页面 / 一手原文为准，百科、知乎、论坛等二手来源只作线索；来源冲突时采信官方或最早的一手来源。',
+    '- 题目里带引号的原话：先原样搜这串话，它能直接定位出处。',
+    '- 「截至某日期 / 当时」：要的是那天的值，不是今天的值；找不到快照就找当时发布的报道。',
+    '- 「获赞最高 / 播放最高」类：必须打开那一条具体内容看标题或正文再判断，不能拿账号简介、认证标签去顶。',
+    '- 表格 / 日志 / 榜单类：先把候选行逐条列出来（日期 + 内容）再逐条对照题目条件，不要扫一眼就给结论。',
+    '- 图表 / 曲线类：按横轴逐点读出各条曲线的数值再比较，不要凭整体走势目测。',
+    '- 论文 / 作者类：先核对标题 / 期刊 / 年份确认是那一篇，抄下完整作者列表再取第一作者，别拿通讯作者或相近的论文顶。',
+    '- 统计 / 计数类：抓官方栏目列表页逐页枚举、按条目去重，并明确边界日期含不含；不要用首页条数或估算。',
+    '- 英文名回译中文名：必须从中文原始来源（学院官网、中文题录等）核实，不能按拼音猜同音字。',
+    '- 数字口径：资料里有相近数字（同比 / 环比、含税 / 不含税、调整前后）时，先对准题目问的口径再取值。',
+  ].join('\n');
+
   // 工具调用范式：模型必须自己发起 web_search / web_fetch，平台才能还原工具轨迹
   const BASE_SYSTEM = [
     '你是联网检索型问答 Agent，可用工具：web_search（联网搜索）、web_fetch（抓取网页正文）、read_image（读取图片/图表内容）。',
@@ -614,14 +632,14 @@ async function main(): Promise<void> {
     },
   };
 
-  const systemPrompt = `${BASE_SYSTEM}\n\n${ANSWER_RULES}`;
+  const systemPrompt = `${BASE_SYSTEM}\n\n${EVIDENCE_RULES}\n\n${ANSWER_RULES}`;
 
   // 收尾提示：与检索阶段的 BASE_SYSTEM 区分 —— 不能再提「可用工具」，
   // 否则推理模型会在纯文本里模仿工具调用句式（[调用工具 web_fetch {...}]）当答案交回来。
   const FINAL_SYSTEM = [
     '你是检索问答助手。检索已经结束，现在只能依据对话里已有的资料作答：不能再调用任何工具，',
     '也不能输出“调用工具”“web_search”“web_fetch”这类字样或任何 JSON 调用片段。',
-  ].join('\n') + `\n\n${ANSWER_RULES}`;
+  ].join('\n') + `\n\n${EVIDENCE_RULES}\n\n${ANSWER_RULES}`;
 
   // 硬看门狗：平台预检只给 60s，工具往返一多就会被直接杀掉判死。
   // 到点无论进行到哪一步，都按协议把手上已有的答案交出去，先保住本题。
@@ -760,7 +778,7 @@ async function main(): Promise<void> {
         maxSnippetChars: 300,
         images: promptImages,
         onEvent,
-        extraSystem: ANSWER_RULES,
+        extraSystem: `${EVIDENCE_RULES}\n\n${ANSWER_RULES}`,
       });
       answer = turn.answer.trim();
       turnUsed = turn;
