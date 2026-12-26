@@ -446,9 +446,11 @@ export async function chatOpenAI(
   }
 
   // 收敛调用：关思考、带 system，明确只给结论（实测 1s 上下出正文）。只发这一次，超时收紧到 20s。
+  // 2026-12-26 final2024 热身实测：难题上 800 有时仍被思考吃光（正文 0 字，交「未能确定」），
+  // 提到 1600 给足「思考尾巴 + 一行答案」的余量。
   const payload = {
     ...body,
-    max_tokens: 800,
+    max_tokens: 1600,
     thinking: { type: 'disabled' as const },
     messages: [
       ...(system ? [{ role: 'system' as const, content: system }] : []),

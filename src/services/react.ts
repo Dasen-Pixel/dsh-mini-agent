@@ -456,6 +456,23 @@ async function finalize(
   return convoAnswer;
 }
 
+/**
+ * 省 token：把早期步数的工具结果压成前 400 字摘要，只保留最近 keepRecent 条完整。
+ * 6 步 ReAct 会把同一份长资料重复发 6 次，token 越滚越大（实测单题 10 万+）；
+ * 压缩后上下文不再滚雪球，同时最近一步的新资料仍然完整。
+ */
+function shrinkOldToolResults(messages: ToolMessage[], keepRecent = 4, maxChars = 400): void {
+  const toolIndexes = messages.map((m, i) => (m.role === 'tool' ? i : -1)).filter((i) => i >= 0);
+  const cut = toolIndexes.length - keepRecent;
+  for (let k = 0; k < cut; k++) {
+    const i = toolIndexes[k];
+    const content = String(messages[i].content ?? '');
+    if (content.length > maxChars) {
+      messages[i] = { ...messages[i], content: content.slice(0, maxChars) + '\n…（更早的资料已压缩，需要可再搜）' };
+    }
+  }
+}
+
 export async function runReAct(options: ReActOptions, cheap: ChatFn): Promise<ReActResult> {
   const { question, endpoint, system, onTool, deadline } = options;
   const finalSystem = options.finalSystem ?? system;
@@ -602,6 +619,8 @@ export async function runReAct(options: ReActOptions, cheap: ChatFn): Promise<Re
         content: text.slice(0, toolResultChars),
       });
     }
+    // 省 token：下一步之前把更早步数的工具结果压短，避免整段上下文重复发送
+    shrinkOldToolResults(messages, 4, 400);
   }
 
   // 步数/时间用尽：强制收敛成答案，绝不交空
