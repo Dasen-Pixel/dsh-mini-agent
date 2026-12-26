@@ -475,7 +475,8 @@ export async function chatOpenAI(
         });
       }
       const text = extractOpenAIText(res).trim();
-      diagNote(`POST ${url} 收敛调用 ok chars=${text.length}`);
+      const rz = ((res.choices?.[0]?.message as { reasoning_content?: string } | undefined)?.reasoning_content ?? '').trim();
+      diagNote(`POST ${url} 收敛调用 ok chars=${text.length} reasoning=${rz.length}`);
       if (text) return text;
     } catch (err) {
       lastError = err;
