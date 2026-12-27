@@ -5,6 +5,20 @@ import { describeError, diagNote } from '../utils/diag';
 /** 对话模型默认超时（生成式回复较慢，普通接口默认 10 秒不够） */
 const LLM_TIMEOUT = 60_000;
 
+/**
+ * 平台网关的保守生成速率（token/s）：实测 79~139，取 70 留余量。
+ * 2026-12-27 实测教训：收尾调用 max_tokens=6000 只剩 39s 时被自己的超时掐断
+ * （TimeoutError），平台把该题用量记成「用量异常或尚未结算」→ 409 拒收整题。
+ * 所以每次发请求前都按剩余时间把 max_tokens 压到「一定写得完」的档。
+ */
+const SAFE_TOK_PER_SEC = 70;
+
+/** 在 timeoutMs 内一定写得完的 max_tokens 上限（留 15% 余量）；太小就不该发这次请求 */
+function fitMaxTokens(maxTokens: number, timeoutMs: number): number {
+  const cap = Math.floor((Math.max(0, timeoutMs) / 1000) * SAFE_TOK_PER_SEC * 0.85);
+  return Math.min(maxTokens, cap);
+}
+
 /** 文本片段 */
 export interface TextPart {
   type: 'text';
@@ -315,12 +329,18 @@ export async function chatWithTools(
           if (endpoint.deadlineAt !== undefined && endpoint.deadlineAt - Date.now() <= 500) {
             throw lastError instanceof Error ? lastError : new Error('已到截止时间，放弃调用');
           }
-          diagNote(`POST ${url} tool-chat model=${model} max_tokens=${budget}`);
+          // 按剩余时间把 max_tokens 压到写得完的档：请求被自己掐断 → 平台记「用量异常」→ 409 拒收整题
+          const timeout = requestTimeout();
+          const fit = fitMaxTokens(budget, timeout);
+          if (fit < 300) {
+            throw lastError instanceof Error ? lastError : new Error('剩余时间不足，跳过模型调用');
+          }
+          diagNote(`POST ${url} tool-chat model=${model} max_tokens=${fit}${fit < budget ? ` (预算 ${budget}，按 ${Math.round(timeout / 1000)}s 剩余时间压档)` : ''}`);
           const res = await postChatWithThinkingFallback<OpenAIToolResponse>(
             url,
-            { ...body, max_tokens: budget },
+            { ...body, max_tokens: fit },
             headers,
-            requestTimeout(),
+            timeout,
           );
           if (res.usage) {
             endpoint.onUsage?.({
@@ -421,8 +441,15 @@ export async function chatOpenAI(
 
   for (const url of urls) {
     try {
-      diagNote(`POST ${url} model=${model} max_tokens=${baseTokens}`);
-      const res = await http.post<OpenAIResponse>(url, body, { headers, timeout: requestTimeout() });
+      // 按剩余时间把 max_tokens 压到写得完的档（超时掐断 → 平台记「用量异常」→ 409 拒收整题）
+      const timeout = requestTimeout();
+      const fit = fitMaxTokens(baseTokens, timeout);
+      if (fit < 300) {
+        diagNote(`POST ${url} 剩余时间不足（${Math.round(timeout / 1000)}s），跳过主调用`);
+        break;
+      }
+      diagNote(`POST ${url} model=${model} max_tokens=${fit}${fit < baseTokens ? ` (预算 ${baseTokens}，按 ${Math.round(timeout / 1000)}s 剩余时间压档)` : ''}`);
+      const res = await http.post<OpenAIResponse>(url, { ...body, max_tokens: fit }, { headers, timeout });
       diagNote(`POST ${url} ok, usages=${JSON.stringify(res.usage ?? null)}`);
       if (res.usage) {
         endpoint.onUsage?.({
@@ -461,12 +488,18 @@ export async function chatOpenAI(
   for (const url of urls) {
     try {
       if (pastDeadline()) break;
-      diagNote(`POST ${url} 收敛调用(thinking=disabled)`);
+      const convTimeout = requestTimeout(20_000);
+      const convFit = fitMaxTokens(1600, convTimeout);
+      if (convFit < 250) {
+        diagNote(`POST ${url} 剩余时间不足（${Math.round(convTimeout / 1000)}s），跳过收敛调用`);
+        break;
+      }
+      diagNote(`POST ${url} 收敛调用(thinking=disabled) max_tokens=${convFit}`);
       const res = await postChatWithThinkingFallback<OpenAIResponse>(
         url,
-        payload,
+        { ...payload, max_tokens: convFit },
         headers,
-        requestTimeout(20_000),
+        convTimeout,
       );
       if (res.usage) {
         endpoint.onUsage?.({
@@ -534,9 +567,15 @@ export async function visionChat(
     const t0 = Date.now();
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        payload.max_tokens = attemptTokens;
-        diagNote(`POST ${url} vision-chat model=${model} max_tokens=${attemptTokens}`);
         const remain = Math.max(1200, timeout - (Date.now() - t0));
+        // 同样按剩余时间压档：读图请求被超时掐断也会让平台把本题记成「用量异常」→ 409
+        const fit = fitMaxTokens(attemptTokens, remain);
+        if (fit < 250) {
+          lastError = new Error('剩余时间不足，跳过读图');
+          break;
+        }
+        payload.max_tokens = fit;
+        diagNote(`POST ${url} vision-chat model=${model} max_tokens=${fit}${fit < attemptTokens ? ` (预算 ${attemptTokens}，按 ${Math.round(remain / 1000)}s 剩余时间压档)` : ''}`);
         const res = await postChatWithThinkingFallback<OpenAIResponse>(url, payload, headers, remain);
         if (res.usage) {
           endpoint.onUsage?.({
