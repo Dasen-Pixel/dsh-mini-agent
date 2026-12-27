@@ -669,12 +669,15 @@ async function main(): Promise<void> {
     const bare = toBareAnswer(answer);
     if (bare) answer = bare;
 
-    // 评测只比对结论：剥掉答案正文里的裸链接，避免把 URL 当答案或触发格式问题
-    answer = answer
+    // 评测只比对结论：剥掉答案正文里的裸链接，避免把 URL 当答案或触发格式问题；
+    // 但题目本身问的就是网址（官网/website）时，剥完会把答案清空 → 平台判「answer 不能为空」→ 这题保留原样。
+    const stripped = answer
       .replace(/https?:\/\/[^\s\])\]]+/g, '')
       .replace(/[ \t]{2,}/g, ' ')
-      .trim()
-      .slice(0, 1_000_000);
+      .trim();
+    if (stripped) answer = stripped;
+    answer = answer.slice(0, 1_000_000);
+    if (!answer.trim()) answer = '未能确定';
     pushText('assistant', answer);
 
     // 轨迹落盘：UTF-8，每行一个完整对象，不允许空行
