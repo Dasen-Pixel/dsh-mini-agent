@@ -611,9 +611,11 @@ async function main(): Promise<void> {
   let turnUsed: Awaited<ReturnType<typeof runAgentTurn>> | null = null;
   let reactStats: Awaited<ReturnType<typeof runReAct>> | null = null;
 
-  // 平台单题限时：预检（带图片的 image-001）只有 60s，正式题 180s。
-  // 预检题（题面带图）继续卡 55s；正式题放宽到 150s，并给收尾留出 40s（推理模型收尾很慢）。
-  const isPreflight = promptImages.length > 0;
+  // 平台单题限时：预检（runner-preflight.png 那张骰子题）只有 60s，正式题 180s。
+  // 注意：正式题也可能在题干里夹带图片（final2024-bench 就有），不能按「有图」判断预检，
+  // 只认预检专用的图片地址/题干特征；否则带图的正式题会被误砍成 55s 预算（实测因此连环超时）。
+  const isPreflight =
+    /runner-preflight/i.test(args.prompt) || /先数出图片中的骰子总数/.test(args.prompt);
   const budgetMs = Number(process.env.DSH_BUDGET_MS || (isPreflight ? 55_000 : 150_000));
   const deadline = startedAt + Math.max(budgetMs - (isPreflight ? 22_000 : 50_000), 25_000);
 
