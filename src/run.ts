@@ -482,6 +482,16 @@ async function main(): Promise<void> {
   const usage = { prompt: 0, completion: 0 };
   const model = args.model || (await resolveModel(args.baseUrl, args.key));
 
+  // 平台单题限时：预检（runner-preflight.png 那张骰子题）只有 60s，正式题 180s。
+  // 注意：正式题也可能在题干里夹带图片（final2024-bench 就有），不能按「有图」判断预检，
+  // 只认预检专用的图片地址/题干特征；否则带图的正式题会被误砍成 55s 预算（实测因此连环超时）。
+  const isPreflight =
+    /runner-preflight/i.test(args.prompt) || /先数出图片中的骰子总数/.test(args.prompt);
+  const budgetMs = Number(process.env.DSH_BUDGET_MS || (isPreflight ? 55_000 : 150_000));
+  const deadline = startedAt + Math.max(budgetMs - (isPreflight ? 22_000 : 50_000), 25_000);
+  const hardStopMs = Math.max(budgetMs - 9_000, 25_000);
+  const hardDeadline = startedAt + hardStopMs - 1500;
+
   const llm: ChatFn = async (messages, system) => {
     try {
       const out = await chatOpenAI(messages, system, {
@@ -489,6 +499,8 @@ async function main(): Promise<void> {
         apiKey: args.key,
         model,
         maxTokens: 900,
+        // 任何模型调用都不能越过硬截止：越过就会被看门狗中途掐断 → 平台记「用量异常」→ 409 拒收整题
+        deadlineAt: hardDeadline,
         onUsage: (u) => {
           usage.prompt += u.prompt;
           usage.completion += u.completion;
@@ -514,6 +526,7 @@ async function main(): Promise<void> {
       model,
       maxTokens: 600,
       timeoutMs: 25_000,
+      deadlineAt: hardDeadline,
       onUsage: (u) => {
         usage.prompt += u.prompt;
         usage.completion += u.completion;
@@ -534,7 +547,7 @@ async function main(): Promise<void> {
       model,
       maxTokens: 6000,
       timeoutMs: opts?.timeoutMs ?? 40_000,
-      deadlineAt: opts?.deadlineAt,
+      deadlineAt: opts?.deadlineAt ?? hardDeadline,
       onUsage: (u) => {
         usage.prompt += u.prompt;
         usage.completion += u.completion;
@@ -610,14 +623,6 @@ async function main(): Promise<void> {
   let answer = '';
   let turnUsed: Awaited<ReturnType<typeof runAgentTurn>> | null = null;
   let reactStats: Awaited<ReturnType<typeof runReAct>> | null = null;
-
-  // 平台单题限时：预检（runner-preflight.png 那张骰子题）只有 60s，正式题 180s。
-  // 注意：正式题也可能在题干里夹带图片（final2024-bench 就有），不能按「有图」判断预检，
-  // 只认预检专用的图片地址/题干特征；否则带图的正式题会被误砍成 55s 预算（实测因此连环超时）。
-  const isPreflight =
-    /runner-preflight/i.test(args.prompt) || /先数出图片中的骰子总数/.test(args.prompt);
-  const budgetMs = Number(process.env.DSH_BUDGET_MS || (isPreflight ? 55_000 : 150_000));
-  const deadline = startedAt + Math.max(budgetMs - (isPreflight ? 22_000 : 50_000), 25_000);
 
   const endpoint = {
     baseUrl: args.baseUrl,
@@ -719,11 +724,12 @@ async function main(): Promise<void> {
     process.exit(0);
   };
 
-  const hardStopMs = Math.max(budgetMs - 9_000, 25_000);
+  // 看门狗必须锚定 startedAt：以前直接 setTimeout(hardStopMs) 是在查询改写（~11s）之后才挂的，
+  // 实际拖到 152s 才触发，正好把还在飞的模型请求掐断 → 平台记「用量异常」→ 409 拒收整题。
   const watchdog = setTimeout(() => {
     process.stderr.write(`[agent] 看门狗触发(${hardStopMs}ms)，立即交卷\n`);
     void finish('watchdog').catch(() => process.exit(0));
-  }, hardStopMs);
+  }, Math.max(1000, startedAt + hardStopMs - Date.now()));
   watchdog.unref?.();
 
   // 主路径：标准 ReAct —— 模型自己在对话里输出 web_search / web_fetch 调用，
@@ -737,7 +743,7 @@ async function main(): Promise<void> {
         system: systemPrompt,
         finalSystem: FINAL_SYSTEM,
         deadline,
-        hardDeadline: startedAt + hardStopMs - 1500,
+        hardDeadline,
         fetchTimeoutMs: 8000,
         toolResultChars: 1800,
         onTool: (e) => pushTool(e.name, e.args, e.result, Date.now()),
@@ -758,7 +764,9 @@ async function main(): Promise<void> {
   // 后者很关键——如果平台模型忽略 tools 直接凭记忆作答，就完全没有检索依据，
   // 必须强制走一遍真实检索，不能让“没搜就答”的结论上桌。
   const noToolUse = !reactStats || reactStats.toolCalls === 0;
-  if (!answer || noToolUse) {
+  // 时间不够就别再起兜底流水线：它在收尾之后才跑（实测 130s+ 才轮到），模型调用会被看门狗掐断 → 409
+  const hasTimeForFallback = Date.now() < deadline;
+  if ((!answer || noToolUse) && hasTimeForFallback) {
     if (noToolUse && answer) {
       process.stderr.write('[agent] ReAct 未发起任何工具调用，改用检索流水线兜底\n');
     }
@@ -823,7 +831,7 @@ async function main(): Promise<void> {
           system: systemPrompt,
           finalSystem: FINAL_SYSTEM,
           deadline,
-          hardDeadline: startedAt + hardStopMs - 1500,
+          hardDeadline,
           fetchTimeoutMs: 8000,
           toolResultChars: 1800,
           onTool: (e) => pushTool(e.name, e.args, e.result, Date.now()),
