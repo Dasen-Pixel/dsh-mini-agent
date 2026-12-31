@@ -3,6 +3,7 @@ import { fetchPageAcross, type SearchResult } from './search';
 import { fetchPageWithCookie, fetchPageRaw } from './fetcher';
 import { firecrawlScrape } from './firecrawl';
 import { describeError, diagNote } from '../utils/diag';
+import { hasToolTalk, isFenceLine, stripFences } from '../utils/answerText';
 
 /**
  * 标准 ReAct 工具调用循环。
@@ -347,11 +348,15 @@ function withTimeout<T>(task: Promise<T>, ms: number, label = '超时'): Promise
  */
 function cleanFinalAnswer(raw: string): string {
   if (!raw) return '';
-  const kept = raw
+  // 模型把工具调用语法写进正文（DeepSeek DSML 标记 / <tool_call> / invoke 标签）：整段作废，
+  // 让调用方换通道兜底 —— 这种文本交上去就是截图里那种「正文全是 <｜｜DSML｜｜…>」
+  if (hasToolTalk(raw)) return '';
+  const kept = stripFences(raw)
     .replace(/\r/g, '')
     .split('\n')
     .map((line) => line.trim())
     .filter((line) => line.length > 0)
+    .filter((line) => !isFenceLine(line))
     .filter(
       (line) =>
         !/^[\[【]?\s*调用工具\b/.test(line) &&
@@ -360,6 +365,8 @@ function cleanFinalAnswer(raw: string): string {
   const text = kept.join('\n').trim();
   if (!text || /^[\s\[\]{}()（）"':,，。.\-—]+$/.test(text)) return '';
   if (/[\[【]\s*调用工具\b/.test(text)) return '';
+  // 围栏被剥掉后如果整段只剩空壳（例如原文只有 ```）也按空处理
+  if (!text.replace(/[`~]/g, '').trim()) return '';
   return text;
 }
 
@@ -407,7 +414,7 @@ async function finalize(
         ...messages,
         {
           role: 'user',
-          content: '检索到此结束。请直接基于以上资料给出最终答案：只输出一行答案本身，不要写依据、来源或解释，不要再调用任何工具。',
+          content: '检索到此结束。请直接基于以上资料给出最终答案：只输出一行答案本身，不要写依据、来源或解释，不要用代码块包裹，不要输出任何标签，不要再调用任何工具。',
         },
       ],
       [],
@@ -435,7 +442,7 @@ async function finalize(
         evidence,
         '',
         '请结合资料直接给出最终答案：只输出一行答案本身（数值/名称/结论，多子问用"；"隔开），' +
-          '不要写依据、来源、解释或检索过程，不要输出“调用工具”或任何函数调用格式，不要留空。',
+          '不要写依据、来源、解释或检索过程，不要用代码块或反引号包裹，不要输出“调用工具”或任何函数调用格式，不要留空。',
       ].join('\n');
       const remaining = Math.max(800, stopAt - Date.now());
       // 把剩余时间当成本次调用的超时传下去：让请求自己的超时来中止（而不是外层 race 放弃后把请求晾在半空），
@@ -521,9 +528,14 @@ export async function runReAct(options: ReActOptions, cheap: ChatFn): Promise<Re
       diagNote(`ReAct 第${steps}步模型调用失败: ${describeError(err)}`);
       break;
     }
-    if (res.content.trim()) lastContent = res.content.trim();
+    if (res.content.trim() && !hasToolTalk(res.content)) lastContent = res.content.trim();
 
     if (res.toolCalls.length === 0) {
+      // 正文是模型模仿出来的工具调用语法（DSML/标签）时不是答案：进收尾，别原样交卷
+      if (hasToolTalk(res.content)) {
+        diagNote('ReAct 第' + steps + '步正文含工具调用语法(DSML)，丢弃并进收尾');
+        break;
+      }
       if (res.content.trim()) return { answer: res.content.trim(), steps, toolCalls, searchHits, fetchOk, fetchFailed };
       break;
     }

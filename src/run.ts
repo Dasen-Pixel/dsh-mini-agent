@@ -18,6 +18,7 @@ import { chatOpenAI, resolveModel, type ChatFn } from './services/llm';
 import { runReAct } from './services/react';
 import { redact, registerSecret, sanitizeUrl } from './utils';
 import { installProxyFromEnv } from './utils/proxy';
+import { hasToolTalk, isFenceLine, stripFences } from './utils/answerText';
 
 // 必须早于任何 fetch：Runner 注入的 HTTP(S)_PROXY + 临时 CA 要接管全局 dispatcher
 installProxyFromEnv();
@@ -222,8 +223,21 @@ function assessAnswer(answer: string): { score: number; reasons: string[] } {
   if (/[\[【]\s*调用工具\b/.test(text) || /^\s*(?:web_search|web_fetch|read_image)\s*[{\[(（]/m.test(text)) {
     return { score: 0, reasons: ['答案残留工具调用文本'] };
   }
+  // 截图里的 DSML 标记（<｜｜ calls> / invoke name= ...）：工具调用语法泄漏，不是答案
+  if (hasToolTalk(text)) {
+    return { score: 0, reasons: ['答案残留工具调用标记(DSML)'] };
+  }
+  // 代码块围栏（```markdown …）：整段被包进代码块说明没按「一行纯答案」作答
+  if (isFenceLine(text)) {
+    return { score: 0, reasons: ['答案被代码块包围'] };
+  }
 
   let score = 3;
+  // 写小作文（老师点名的问题）：评测只比对结论，超长答案既费 token 又容易判错
+  if (text.length > 300) {
+    score -= 1;
+    reasons.push('答案过长');
+  }
   if (DRAFT_PATTERNS.some((re) => re.test(text))) {
     score -= 1;
     reasons.push('含犹豫/推理草稿痕迹');
@@ -261,12 +275,15 @@ function assessAnswer(answer: string): { score: number; reasons: string[] } {
  * 取第一个非空、非引用行，去掉「答案：」前缀、引用角标和 Markdown 加粗。
  */
 function toBareAnswer(raw: string): string {
-  const lines = raw
+  const lines = stripFences(raw)
     .replace(/\r/g, '')
     .split('\n')
     .map((l) => l.replace(/\*\*/g, '').trim())
     .filter((l) => l.length > 0)
-    .filter((l) => !/^[\[【]\s*\d+\s*[\]】]/.test(l) && !/^(?:来源|参考|依据|引用|出处)\s*[:：]/.test(l));
+    .filter((l) => !isFenceLine(l))
+    .filter((l) => !/^[\[【]\s*\d+\s*[\]】]/.test(l) && !/^(?:来源|参考|依据|引用|出处)\s*[:：]/.test(l))
+    // 只有标签的空行（「答案：」「结论如下」）不能当成答案
+    .filter((l) => !/^(?:最终)?(?:答案|结论|回答|结果)(?:如下|为|是)?\s*[:：]?\s*$/.test(l));
   if (lines.length === 0) return '';
   let first = lines[0]
     .replace(/^(?:最终)?答案\s*[:：]\s*/, '')
@@ -275,6 +292,9 @@ function toBareAnswer(raw: string): string {
     .trim();
   // 去掉像「（来源：…）」「(见 …)」这类跟答案无关的尾巴
   first = first.replace(/[（(]\s*(?:来源|出处|参考|见|详见)[^）)]*[）)]\s*$/g, '').trim();
+  // 去掉模型给答案套的 Markdown 记号：整段反引号 / 行内反引号
+  const unBackticked = first.replace(/^`+/, '').replace(/`+$/, '').trim();
+  if (unBackticked && !/^\s*$/.test(unBackticked)) first = unBackticked;
   return first;
 }
 
@@ -587,6 +607,7 @@ async function main(): Promise<void> {
   const ANSWER_RULES = [
     '作答规则（自动评测，只认最终答案）：',
     '- 只输出一行纯答案（数值/名称/结论），不加引导词、不解释、不加[1]引用、不换行、不写来源；',
+    '- 纯文本：不要用代码块(```)、反引号、加粗、标题等 Markdown 记号包裹答案，整条答案不超过 100 字；',
     '- 多子问按题目顺序全部作答，用"；"隔开（英文题用"; "），不能漏题；',
     '- 写法贴题：日期 YYYY-MM-DD，问名字只写名字，问数量带题目要求单位；千美元(USD\'000)等换算成精确值，能相减算准就精确相减；',
     '- 禁止输出"未检索到""无法确定"这类空话，必须给最可能的具体值；问页面公开标注字段的只照原文答，原文为空写"未标注"；',
@@ -642,7 +663,8 @@ async function main(): Promise<void> {
   // 否则推理模型会在纯文本里模仿工具调用句式（[调用工具 web_fetch {...}]）当答案交回来。
   const FINAL_SYSTEM = [
     '你是检索问答助手。检索已经结束，现在只能依据对话里已有的资料作答：不能再调用任何工具，',
-    '也不能输出“调用工具”“web_search”“web_fetch”这类字样或任何 JSON 调用片段。',
+    '也不能输出“调用工具”“web_search”“web_fetch”这类字样或任何 JSON 调用片段（包括 <｜｜…> 这类标记）。',
+    '只写一行纯答案，不要用代码块或反引号包裹。',
   ].join('\n') + `\n\n${EVIDENCE_RULES}\n\n${ANSWER_RULES}`;
 
   // 硬看门狗：平台预检只给 60s，工具往返一多就会被直接杀掉判死。
@@ -653,11 +675,13 @@ async function main(): Promise<void> {
     finished = true;
     if (!answer.trim()) answer = '未能确定';
 
-    // 最后一道护栏：模型模仿出的「[调用工具 ...]」行不是答案，提交前彻底剔除
+    // 最后一道护栏：模型模仿出的「[调用工具 ...]」行、DSML 标记行、代码块围栏行都不是答案，提交前彻底剔除
     answer = answer
       .split('\n')
       .filter(
         (line) =>
+          !isFenceLine(line) &&
+          !hasToolTalk(line) &&
           !/^\s*[\[【]?\s*调用工具\b/.test(line) &&
           !/^\s*[\[【]?\s*(?:web_search|web_fetch|read_image)\s*[{\[(（]/.test(line),
       )
@@ -668,6 +692,13 @@ async function main(): Promise<void> {
     // 判分只认答案本身：去掉 [1][2] 依据、解释段落，只留第一行纯答案
     const bare = toBareAnswer(answer);
     if (bare) answer = bare;
+
+    // 写小作文（老师点名的问题）：评测只比对答案，一行超过 300 字的直接截到分句边界
+    if (answer.length > 300) {
+      const cut = answer.slice(0, 300);
+      const at = Math.max(cut.lastIndexOf('；'), cut.lastIndexOf(';'), cut.lastIndexOf('，'), cut.lastIndexOf(', '), cut.lastIndexOf(' '));
+      answer = (at >= 120 ? cut.slice(0, at) : cut).trim();
+    }
 
     // 评测只比对结论：剥掉答案正文里的裸链接，避免把 URL 当答案或触发格式问题；
     // 但题目本身问的就是网址（官网/website）时，剥完会把答案清空 → 平台判「answer 不能为空」→ 这题保留原样。
